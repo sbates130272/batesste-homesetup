@@ -3,7 +3,7 @@
 # ~/.hermes/.env.
 #
 # ~/.secrets.env is the source of truth for these across the fleet. Hermes
-# cannot read it directly: custom_providers[].key_env and the MCP config's
+# cannot read it directly: providers.<name>.key_env and the MCP config's
 # ${VAR} references only name environment variables, and pointing the units
 # at ~/.secrets.env wholesale would hand ANTHROPIC_API_KEY, the AWS pair,
 # the other GitHub tokens and HF_TOKEN to an agent that has a local shell
@@ -69,6 +69,19 @@ else
   echo "warning: could not reach $LEMONADE_URL -- syncing without verification" >&2
 fi
 
+# `hermes model` and the dashboard's endpoint form each mint their own
+# variable for a custom endpoint's key (HERMES_CUSTOM_<host>_<hash>_API_KEY,
+# HERMES_PROVIDER_<name>_<hash>_API_KEY) and point config.yaml at it. That
+# is a copy of the Lemonade key this script does not rotate. models.yaml
+# names LEMONADE_API_KEY and apply-model-config.py re-asserts it, so such
+# a variable is unreferenced after a deploy -- but say so, because one that
+# is still referenced is the September outage with a longer name.
+if grep -qE '^HERMES_(CUSTOM|PROVIDER)_[A-Z0-9_]+_API_KEY=' "$HERMES_ENV"; then
+  echo "note: $HERMES_ENV holds a Hermes-generated endpoint key variable:"
+  grep -oE '^HERMES_(CUSTOM|PROVIDER)_[A-Z0-9_]+_API_KEY' "$HERMES_ENV" | sed 's/^/        /'
+  echo "      it is not rotated here. Run apply-model-config.py so nothing reads it."
+fi
+
 # The github MCP server reads this via a ${GITHUB_PERSONAL_ACCESS_TOKEN}
 # reference in mcp.yaml. The copy that used to sit in ~/.hermes/.env was a
 # hand-placed classic PAT that had since been revoked, so the server
@@ -131,4 +144,4 @@ chmod 600 "$HERMES_ENV"
 
 echo "synced LEMONADE_API_KEY, VOICE_TOOLS_OPENAI_KEY, STT_OPENAI_BASE_URL, NO_PROXY," \
      "GITHUB_PERSONAL_ACCESS_TOKEN -> $HERMES_ENV"
-echo "restart to pick it up: systemctl --user restart hermes-gateway hermes-dashboard"
+echo "restart to pick it up: systemctl --user restart hermes-gateway"

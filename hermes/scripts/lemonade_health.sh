@@ -171,9 +171,9 @@ probe_model() {
 }
 
 check_inference() {
-  # Only the default model is probed. Probing all three would force
-  # Lemonade to cycle every slot on every health check, which is a load
-  # test dressed up as a health check.
+  # Only the default model is probed. Probing every configured model
+  # would load the fallback 4B beside the 35B on every health check,
+  # which spends the GTT headroom this check exists to protect.
   if probe_model "$PROBE_MODEL"; then
     record "Inference" "PASS" "$PROBE_MODEL responded ($PROBE_CHARS chars)"
     return
@@ -195,25 +195,30 @@ check_inference() {
 check_resources() {
   local ssh_cmd="ssh -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=yes $SSH_HOST"
 
-  local vram total used pct
-  vram=$($ssh_cmd "rocm-smi --showmeminfo vram 2>/dev/null" 2>&1) || true
-  if echo "$vram" | grep -q "VRAM Total Memory"; then
-    total=$(echo "$vram" | grep "VRAM Total Memory" | awk '{print $NF}')
-    used=$(echo "$vram" | grep "VRAM Total Used" | awk '{print $NF}')
+  # GTT, not VRAM. snoc-strix is a Strix Halo: "VRAM" there is the 512 MB
+  # BIOS carve-out and says nothing, while every model lives in GTT. This
+  # check read VRAM until December 2026 and reported a healthy 29% while
+  # loom-serve was dying of RESOURCE_EXHAUSTED at 98% GTT.
+  local mem total used pct
+  mem=$($ssh_cmd "rocm-smi --showmeminfo gtt 2>/dev/null" 2>&1) || true
+  if echo "$mem" | grep -q "GTT Total Memory"; then
+    total=$(echo "$mem" | grep "GTT Total Memory" | awk '{print $NF}')
+    used=$(echo "$mem" | grep "GTT Total Used" | awk '{print $NF}')
     if [ -n "$total" ] && [ -n "$used" ] && [ "$total" -gt 0 ] 2>/dev/null; then
       pct=$(( used * 100 / total ))
-      # Not a failure on its own: three resident models are *meant* to fill
-      # VRAM. Only a near-full card, which evicts on the next load, is.
-      if [ "$pct" -gt 95 ]; then
-        record "GPU-VRAM" "FAIL" "${pct}% used -- next model load will evict"
+      # Not a failure on its own: resident models are *meant* to fill it.
+      # Past 90% the next long context exhausts the driver, and loom-serve
+      # does not degrade when that happens, it exits mid-stream.
+      if [ "$pct" -gt 90 ]; then
+        record "GPU-GTT" "FAIL" "${pct}% used -- one long context from RESOURCE_EXHAUSTED"
       else
-        record "GPU-VRAM" "PASS" "${pct}% used"
+        record "GPU-GTT" "PASS" "${pct}% used"
       fi
     else
-      record "GPU-VRAM" "FAIL" "could not parse rocm-smi VRAM values"
+      record "GPU-GTT" "FAIL" "could not parse rocm-smi GTT values"
     fi
   else
-    record "GPU-VRAM" "FAIL" "rocm-smi unreachable or no output"
+    record "GPU-GTT" "FAIL" "rocm-smi unreachable or no output"
   fi
 
   local lemond_status
@@ -224,12 +229,14 @@ check_resources() {
     record "Service-lemond" "FAIL" "${lemond_status:-unreachable}"
   fi
 
-  local llama_count
-  llama_count=$($ssh_cmd "pgrep -c llama-server 2>/dev/null" 2>&1) || true
-  if [ -n "$llama_count" ] && [ "$llama_count" -ge 1 ] 2>/dev/null; then
-    record "LlamaProcesses" "PASS" "$llama_count llama-server process(es)"
+  # Any backend, not llama-server by name: the main model is served by
+  # loom-serve, and a box running only that used to fail this check.
+  local backend_count
+  backend_count=$($ssh_cmd "pgrep -c -x 'llama-server|loom-serve' 2>/dev/null" 2>&1) || true
+  if [ -n "$backend_count" ] && [ "$backend_count" -ge 1 ] 2>/dev/null; then
+    record "Backends" "PASS" "$backend_count llama-server/loom-serve process(es)"
   else
-    record "LlamaProcesses" "FAIL" "no llama-server processes"
+    record "Backends" "FAIL" "no llama-server or loom-serve process"
   fi
 
   local disk_pct

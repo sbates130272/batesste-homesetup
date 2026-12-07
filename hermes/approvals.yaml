@@ -73,15 +73,22 @@ command_allowlist:
   # driver's `type_text` and `press_key`. The `:background` / `:foreground`
   # suffix is the delivery mode; foreground briefly raises the window and
   # changes focus, which is why Hermes scopes it separately. Both are listed
-  # here because the only desktop these reach is the one inside the
-  # batesste-cua-driver container, where "steals focus" has no one to steal
-  # it from.
+  # because the desktop these reach is the bot's own Bot Screen, where
+  # "steals focus" has no one to steal it from unless a person has taken
+  # the screen over -- and then the lease refuses the bot outright.
   #
-  # The ceiling that replaces these prompts is the container: no host
-  # filesystem, no reachable network but loopback noVNC, and hard memory and
-  # pid limits. cua/capability-manifest.yaml would be a second, narrower one,
-  # but it cannot be enforced while the driver runs over `docker exec` --
-  # cua/README.md#permissions has the reason.
+  # THERE IS NO CEILING BEHIND THESE ANY MORE. When this list was written
+  # the desktop was the batesste-cua-driver container: no host filesystem,
+  # no network but loopback, hard memory and pid limits, so "always allow
+  # every click" was bounded by the box it happened in. That container was
+  # retired in December 2026 for Hermes' built-in Bot Screen, which is an
+  # Xfce session on the host running as batesste. Every entry below is now
+  # a standing approval to click and type anywhere that session can reach,
+  # including its terminal. That is the same reach the terminal tool
+  # already has, so it is not a new class of exposure, but it is no longer
+  # a contained one. `computer_use.permission_mode: bounded` with a
+  # capability manifest is the narrower answer and is now possible; see
+  # computer-use.yaml.
   - cua:click:background
   - cua:click:foreground
   - cua:double_click:background

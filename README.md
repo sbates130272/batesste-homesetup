@@ -290,11 +290,11 @@ When they drifted, every model call returned `HTTP 401` and every
 scheduled job failed quietly into Telegram for twelve days; the sync
 script and the health check both exist to make that loud.
 
-The agent can also drive a GUI. The server is headless, so
-[hermes/cua](./hermes/cua) gives it a desktop in a container — an X
-server, a browser and an accessibility bus, with Hermes reaching the
-driver through `docker exec` rather than over any network. Watch it work
-at `http://127.0.0.1:6080/vnc.html`, view-only by default.
+The agent can also drive a GUI. The server is headless, so Hermes gives
+the bot its own Xfce screen on the host (the Bot Screen), which Hermex
+and the dashboard stream live and let a person take over.
+[hermes/computer-use.yaml](./hermes/computer-use.yaml) holds the
+settings; the container this repo used to build for the job is gone.
 
 See [the README.md](./hermes/README.md) for the model evidence, the
 rotation runbook, and the two historical fixes — the dashboard port

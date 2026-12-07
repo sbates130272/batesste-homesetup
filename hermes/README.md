@@ -17,9 +17,8 @@ of decisions that would otherwise be lost on the next update:
 | [`voice.yaml`](./voice.yaml) | Which STT and TTS providers, and why not the obvious one |
 | [`apply-model-config.py`](./apply-model-config.py) | Merges those into `~/.hermes/config.yaml` and any profiles |
 | [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env` |
-| [`cua/`](./cua/) | The containerised desktop the agent drives, and its config block |
-| [`webui/`](./webui/) | The one local patch `~/Projects/hermes-webui` carries |
-| [`systemd/user/`](./systemd/user/) | The dashboard's loopback bind, and the WebUI unit |
+| [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
+| [`systemd/user/`](./systemd/user/) | The old dashboard unit's loopback bind, dormant unless the migration is restored |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
@@ -30,6 +29,12 @@ of decisions that would otherwise be lost on the next update:
 
 Run it after `hermes update`, after a Lemonade key rotation, and after
 editing `models.yaml` or `mcp.yaml`.
+
+**Do not skip the dry run after an update.** On 2026-12-05 a config
+rewrite on the way to schema v56 dropped `mcp_servers`,
+`fallback_providers`, the `kanban` profile keys and the context cap from
+`~/.hermes/config.yaml` without a word, and nothing noticed for two days
+because nothing was run. Everything it dropped was still in this folder.
 
 ## MCP servers
 
@@ -101,26 +106,58 @@ The bulk of the list is the `computer_use` desktop actions. Hermes gates
 every click, keystroke and drag through the same approval path as a
 dangerous shell command, and — contrary to what this repo claimed until
 September 2026 — cua-driver's `permission_mode` has nothing to do with
-it. See [`cua/README.md`](./cua/README.md#permissions) for the two gates
-and which one does what.
+it. Those entries were written when the desktop was a container. It is
+now the bot's own screen on the host, so each is a standing approval with
+nothing behind it; [`approvals.yaml`](./approvals.yaml) says so where the
+entries are, and [Computer use](#computer-use) has the rest.
 
 ## Processes and ports
 
-Hermes runs as **user** units under a lingering session (`Linger=yes` for
-`batesste`), not system units. They will not show up in a `systemctl
-status` sweep and need `--user` on every command.
+Hermes runs as one **user** unit under a lingering session (`Linger=yes`
+for `batesste`), not a system unit. It will not show up in a `systemctl
+status` sweep and needs `--user` on every command.
 
-| Unit | Scope | Listens on | Reached via |
-| --- | --- | --- | --- |
-| `hermes-gateway.service` | user | `0.0.0.0:8642` | LAN, bearer key |
-| `hermes-dashboard.service` | user | `127.0.0.1:9119` | `tailscale serve :9119` → nginx `:9120`, then the dashboard's own login |
-| `hermes-webui.service` | user | `127.0.0.1:8787` | `tailscale serve :8787`, direct — no nginx — then the WebUI's own password |
-| `batesste-cua-driver` (container) | docker | `127.0.0.1:6080` | noVNC, view-only; the driver itself is `docker exec` only |
-| WhatsApp bridge (child of the gateway) | none — spawned process | `127.0.0.1:3020` | the gateway only |
+| What | Listens on | Reached via |
+| --- | --- | --- |
+| `hermes-gateway.service`, API server | `0.0.0.0:8642` | LAN, bearer key |
+| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `tailscale serve :9119` → nginx `:9120`, then `dashboard.basic_auth` |
+| Bot Screen (Xvnc + Xfce, child of the gateway) | a Unix socket under `~/.hermes/bot-desktop/` | the dashboard and Hermex only |
+| WhatsApp bridge (child of the gateway) | `127.0.0.1:3020` | the gateway only |
 
-The gateway unit does the messaging-platform work (WhatsApp is the only
-platform configured) and also hosts Hermes's own OpenAI-compatible API
-server on 8642, enabled by `API_SERVER_*` in `~/.hermes/.env`.
+The gateway does the messaging-platform work (WhatsApp is the only
+platform configured), hosts Hermes's own OpenAI-compatible API server on
+8642, enabled by `API_SERVER_*` in `~/.hermes/.env`, and since 2026-12-06
+serves the dashboard as well.
+
+That last part was `hermes gateway migrate --backends`. Before it there
+was a separate `hermes-dashboard.service` on 9119; the migration moved the
+port into the gateway (`webapp.enabled`, `webapp.host`, `webapp.port` in
+`config.yaml`), then stopped and disabled the old unit behind a
+`hermes-migrated.conf` drop-in. The unit file is still there. Started by
+hand it exits 78 and stays down, which is correct, and which is why
+nothing in this repo restarts or health-checks it any more.
+`hermes gateway migrate --backends --restore` undoes the move.
+
+What the gateway serves on 9119 is Hermes' "Webapp" (chat, Git review, a
+file tree, the Bot Screen), not the older admin-console pages; upstream is
+explicit that those are not served at a moved address. That is the
+interface this deployment uses now.
+
+**Two things were retired in December 2026**, both superseded by the
+above:
+
+- **`hermes-webui`**, the separate project in `~/Projects/hermes-webui`
+  on `:8787`. It was kept through November as the only front end with a
+  usable chat and a commit button that signed. The Webapp covers the
+  first; the second is in [Signing](#signing-and-where-it-does-not-happen).
+- **`batesste-cua-driver`**, the containerised desktop. See
+  [Computer use](#computer-use).
+
+Neither is deployed by `deploy.sh` any more. What they left on the box is
+not removed by it either: the disabled `hermes-webui.service` unit file,
+the `tailscale serve :8787` entry, `~/.local/bin/cua-driver-docker`, the
+container image, and the `HERMES_WEBUI_*` lines in the dotfiles'
+`~/.config/environment.d/50-hermes.conf`.
 
 **Telegram was disabled on 2026-09-21** and is no longer in use. There is
 no `TELEGRAM_ENABLED` flag — the platform activates purely on a valid
@@ -129,90 +166,44 @@ commenting that line out. It is commented rather than deleted, so
 re-enabling is removing one `#` and restarting the gateway.
 `TELEGRAM_ALLOWED_USERS` was left in place for the same reason.
 
-What `ExecStart` names is not what runs. The dashboard unit names
-`~/.hermes/hermes-agent/venv/bin/python` and the WebUI `/usr/bin/python3`;
-both re-execute under Hermes' own managed interpreter,
-`~/.hermes/tools/python-3.14.x…/`. The gateway unit names a launcher,
-`~/.hermes/hermes-agent/.hermes/bin/hermes`, that starts on that
-interpreter directly, and `~/.local/bin/hermes` — the command line — goes
-through the same launcher. Upstream has worked this way since 0.22; it
-arrived here with the 0.21.4 → 0.23.2 update. The venv is still there,
-still Python 3.11, and now useful for one thing: a one-off script that
+What `ExecStart` names is a launcher,
+`~/.hermes/hermes-agent/.hermes/bin/hermes`, that starts on Hermes' own
+managed interpreter, `~/.hermes/tools/python-3.14.x…/`; `~/.local/bin/hermes`
+— the command line — goes through the same launcher. The venv in the
+checkout is still there and useful for one thing: a one-off script that
 imports Hermes modules has to be run with `venv/bin/python` from the
 checkout directory, because the managed interpreter invoked by hand does
 not have the dependencies on its path.
 
-`hermes-webui` is a **separate project** (`~/Projects/hermes-webui`), not
-part of the agent. It imports the agent in-process, which is why it follows
-the agent onto the same interpreter. Its unit is the one in
-[`systemd/user/`](./systemd/user/) that is a whole unit rather than a
-drop-in, because nothing else generates it — it used to be a hand-written
-system unit tracked nowhere, and had already drifted from the stray copy
-in the project checkout.
-
-It is user-scoped for two reasons that are not tidiness: only a user unit
-can reach the login session's gpg-agent, which its Git panel needs to sign
-a commit; and only a user unit reads `~/.config/environment.d/`, which is
-where its environment lives. That file belongs to the `systemd` package in
-the dotfiles, not to this repo — see [`webui/`](./webui/) for the whole
-picture, including the one local patch that checkout carries, what that
-patch does and does not cover, and the password.
-
 The dashboard's path through nginx is not incidental — see
 [Appendix: why nginx is in the path](#appendix-a--the-dashboard-and-port-9119).
 
-## Front ends: which one does what
+## Front ends
 
-There are three ways to talk to this agent from a browser or a phone, and
-they are not interchangeable. Sessions by origin in `~/.hermes/state.db`
-on 2026-11-19: 339 cron, 63 WebUI, 45 CLI, five between kanban, one-shot
-and WhatsApp, and two `tui` from June — the label the dashboard's chat
-shares with `hermes --tui` in a terminal, so at most two from the
-dashboard. None from Hermex.
-
-| | Dashboard (`:9119`) | WebUI (`:8787`) | Hermex on the dashboard |
-| --- | --- | --- | --- |
-| Chat | the Hermes TUI in a browser terminal | a real chat UI | native iOS |
-| Git panel | none | yes | yes |
-| A commit made from the UI is signed | — | yes, with the patch | **no** |
-| File editor | none | yes | — |
-| Login | `dashboard.basic_auth` | its own password | `dashboard.basic_auth` |
-
-The dashboard in a browser is an admin console with a terminal in it. The
-richer workspace Hermes ships — Git review, a file tree, a host terminal —
-belongs to the Desktop app and to "Webapp" mode, which serves that same
-workspace from the gateway. Webapp is not enabled here, its bundle is not
-built, and its default port is `127.0.0.1:9120`, **which the nginx shim
-already holds**. Move one of them before setting `webapp.enabled`.
-
-So the WebUI stays, for now, for two reasons: it is the only interactive
-front end anyone actually uses, and its Git panel is the only commit
-button on this box that produces a signed commit.
+Two, and they are the same server: the dashboard at `:9119` in a browser,
+and Hermex on a phone, which talks to that dashboard. Both get chat, the
+Git review pane, files and the Bot Screen. Both log in with
+`dashboard.basic_auth`.
 
 ### Signing, and where it does not happen
 
-Three different code paths make commits, and they do not agree:
+Two code paths make commits, and they do not agree:
 
 - **The agent runs `git commit` itself**, through its terminal tool, from
-  any front end. Nothing overrides Git's configuration on that path, both
-  units have the session's `HOME` and `XDG_RUNTIME_DIR`, and so
-  `~/.gitconfig` signing applies. This does not depend on the WebUI.
-- **The WebUI's Git panel**, which signs only because of the
-  [local patch](./webui/).
+  any front end. Nothing overrides Git's configuration on that path, the
+  unit has the session's `HOME` and `XDG_RUNTIME_DIR`, and so
+  `~/.gitconfig` signing applies.
 - **The dashboard's commit route**, `POST /api/git/review/commit`, used by
-  Hermex's Git screen and by the Desktop and Webapp review panes. It runs
-  Git with `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pointed at
-  `/dev/null` (`hermes_cli/_subprocess_compat.py`), so the signing
-  configuration is never read and the commit comes out unsigned. Confirmed
-  on 0.23.2 by calling the function against a scratch repository.
+  Hermex's Git screen and by the review pane in a browser. It runs Git
+  with `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` pointed at `/dev/null`
+  (`hermes_cli/_subprocess_compat.py`), so the signing configuration is
+  never read and the commit comes out unsigned. Confirmed on 0.23.2 by
+  calling the function against a scratch repository; not re-checked on
+  0.23.6.
 
-The practical rule: **from Hermex, ask the agent to commit in chat; do not
-use the Git screen's commit button.**
-
-Signing is also not as airtight as the patch makes it sound. Five unsigned
-commits carrying this user's identity landed in repositories under
-`~/.hermes/webui/workspace` between 2026-09-18 and 2026-11-07, after the
-patch went in. Which path made them has not been established.
+The practical rule: **ask the agent to commit in chat; do not use the
+commit button.** With the WebUI retired there is no button on this box
+that signs.
 
 ## Connecting Hermex
 
@@ -236,9 +227,8 @@ it is also what lets the dashboard accept the tailnet hostname
 
 In the app, add a server with the `public_url` value exactly: `https`, the
 `:9119`, no path. Not the bare hostname — 443 on this host is the Funnel
-gateway, a different service, and answers `/api/status` with 404 — and
-not `:8787`, which
-would add the WebUI as a legacy server. Type the credentials rather than
+gateway, a different service, and answers `/api/status` with 404. Type
+the credentials rather than
 accepting autofill: several unrelated logins live on this hostname at
 other ports.
 
@@ -266,7 +256,7 @@ only matter if it is passed through a double-quoted shell string. Leave
 `password` empty. Then:
 
 ```bash
-systemctl --user restart hermes-dashboard
+systemctl --user restart hermes-gateway
 curl --noproxy '*' -s http://127.0.0.1:9119/api/status   # auth_required: true, auth_providers: ["basic"]
 ```
 
@@ -344,7 +334,7 @@ hermes config set WHATSAPP_HOME_CHANNEL <number>@s.whatsapp.net
 Cron delivery reads the same variable (`scheduler_delivery.py`), so a
 scheduled job set to `deliver: origin` with no recorded origin lands here.
 
-### Voice notes transcribe locally, on purpose
+### Voice notes, and why they needed ffmpeg on another machine
 
 Everything else here routes to Lemonade on `snoc-strix`, so STT was pointed
 there too — `stt.provider: openai` with `STT_OPENAI_BASE_URL` overridden to
@@ -373,127 +363,159 @@ the message: the gateway substitutes
 and the model answers *that*. You get a reply, it is fluent, and it is
 about the existence of an audio file rather than a word you said.
 
-`voice.yaml` therefore pins `stt.provider: local`. faster-whisper decodes
-Opus natively, which removes the container negotiation instead of losing
-it, and `base` on a 20-second clip is not work the beelink notices. It is
-installed lazily on first use, so nothing is resident until a voice note
-arrives.
+So from September to December 2026 `voice.yaml` pinned `stt.provider:
+local`, faster-whisper on the beelink, which decodes Opus natively.
 
-TTS stays on `edge` — no API key, no local model, nothing to rotate. It is
-not automatic: replies are text unless the model calls `text_to_speech`, or
+**Fixed on strix on 2026-12-07.** Lemonade's `whisper-server` has a
+`--convert` flag that transcodes whatever arrives with ffmpeg, and strix
+had neither the flag nor ffmpeg. With ffmpeg installed and
+`whispercpp.args: --convert --tmp-dir /var/cache/lemonade` in
+`/var/lib/lemonade/config.json`, the same clip transcribes as Ogg, m4a
+and mp3, in 0.5–1.7 s against 8.9 s for local `base`. `voice.yaml` is
+back on `stt.provider: openai`.
+
+Both halves of that fix live on another machine and were made by hand.
+If voice notes go quiet again, check that strix still has ffmpeg and the
+flag before anything here; `provider: local` is the way back and needs
+nothing from strix.
+
+TTS is on `snoc-strix` too: `kokoro-v1`
+through Hermes' `openai` TTS provider, since 2026-12-05. It stayed on Edge
+until then only because kokoro failed to load server-side, and it runs on
+the CPU there, so it costs the GPU nothing. `provider: edge` in
+`voice.yaml` is the way back. It is not automatic: replies are text unless the model calls `text_to_speech`, or
 the chat is switched with `/voice`, whose modes are `off`, `voice_only` and
 `all`. `voice.auto_tts` is the fleet-wide default behind them and is left
 `false`.
 
 ## Model routing
 
-One Lemonade server (`snoc-strix`, 96 GB VRAM, ROCm llama.cpp) serves
-everything. Its binding constraint is `max_loaded_models: 3` — three LLMs
-resident at a time, per model category. Naming a fourth model anywhere in
-the routing table does not fail; it silently evicts a resident one and
-pays a ~40 s cold load on the next call to it. **The entire routing table
-is therefore built around naming exactly three LLMs and never a fourth.**
+One Lemonade server (`snoc-strix`, a Strix Halo with 120 GiB of GTT)
+serves everything, and one model serves every role:
 
 | Role | Model | Why |
 | --- | --- | --- |
-| Main agent, vision, curator, monitor | `Qwen3.6-35B-A3B-MTP-GGUF` | Fastest measured *and* newest and largest |
-| Fallback and delegation | `Qwen3-Coder-30B-A3B-Instruct-GGUF` | Coding-tuned, different lineage from the main model |
-| All short side-calls | `Qwen3.5-4B-MTP-GGUF` | Small and vision-capable; keeps titles and triage off the main model's queue |
-| Speech-to-text | `Whisper-Large-v3-Turbo` | Transcription is a separate Lemonade slot category, so it costs none of the three |
-| Text-to-speech | Edge (not Lemonade) | `kokoro-v1` fails to load server-side |
+| Main agent, delegation, every auxiliary task | `Qwen4-35B-A3B-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
+| Fallback, on strix and then on `snoc-gaming` | `Qwen3.5-4B-MTP-GGUF` | A different backend (llama.cpp), loaded only when the main model has failed |
+| Speech-to-text | `Whisper-Large-v3-Turbo` on strix | Needs ffmpeg there; see [Voice notes](#voice-notes-and-why-they-needed-ffmpeg-on-another-machine) |
+| Text-to-speech | `kokoro-v1` on strix | CPU-side there |
+| Image generation | `SD-Turbo` on strix | Its own slot category, loaded on demand |
 
-### The evidence
+The main model is served by `loom-serve`, not llama.cpp. Its model card
+claims 87.6–96.3 tok/s decode on a Strix Halo, about twice llama.cpp ROCm
+on the same weights. Those are the vendor's numbers; nothing has been
+benchmarked here since September, and the models in that table
+(`Qwen3.6-35B-A3B-MTP-GGUF`, the 30B coder, `gpt-oss-20b`) are no longer
+on the server.
 
-Six candidates, each measured cold-loaded on `snoc-strix`: a tool-calling
-prompt against a two-argument function schema, then a 400-token
-generation. All six emitted a well-formed tool call with correct
-arguments, so correctness did not separate them and throughput did.
+### The constraint was GTT
 
-| Model | tok/s | Tool call | Load |
-| --- | --- | --- | --- |
-| `Qwen3.6-35B-A3B-MTP-GGUF` | **74.4** | ✓ | 9.8 s |
-| `Qwen3-Coder-30B-A3B-Instruct-GGUF` | 72.3 | ✓ | 5.9 s |
-| `gpt-oss-20b-mxfp4-GGUF` | 67.7 | ✓ | 6.9 s |
-| `Qwen3.5-4B-MTP-GGUF` | 85.5 | ✓ | 4.6 s |
-| `Qwen3.5-4B-GGUF` (no MTP) | 56.9 | ✓ | 5.0 s |
-| `Qwen3.6-35B-A3B-GGUF` (no MTP) | 51.6 | ✓ | 41.5 s |
-| `Qwen3.6-27B-MTP-GGUF` | 23.1 | ✓ | 6.8 s |
+Until December 2026 this section was built around Lemonade's
+`max_loaded_models: 3` and the cost of naming a fourth model. That was
+never what ran out once the main model moved to `loom-serve`.
 
-The headline is MTP, twice. The 35B pair and the 4B pair are each the
-same weights with and without multi-token speculative decoding, and it
-is worth +44 % and +50 % respectively. That is what makes the largest
-model also the fastest one, and it is why the previous default
-(`gpt-oss-20b`) is no longer worth the tradeoff. The 27B is a dense
-model rather than A3B MoE — 27 B active parameters against 3 B — which
-is the whole of its 3× disadvantage.
+`loom-serve` crashed at least a dozen times between 2026-12-05 and
+12-07. The last one was preceded in the journal by the driver reporting
+`RESOURCE_EXHAUSTED`, and for the nine on 6 and 7 December Prometheus has
+`amd_gpu_used_gtt` at 60.5–62.8 GiB of 62.8 in the five minutes before
+each. (The three on 5 December happened at ~52.8 GiB and are not
+explained by this.) `loom-serve` does not degrade when the driver refuses
+an allocation. It exits mid-stream and Hermes sees `model is unavailable;
+inspect /v1/status`.
+
+**The cause was the kernel's GTT limit.** The BIOS on strix gives Linux
+nearly all 128 GiB, but that only decides how much RAM the kernel has;
+how much of it the GPU may map is a separate limit, and it had never been
+raised. strix runs the `amdgpu-dkms` driver, which uses its own `amdttm`
+module rather than the in-tree `ttm`, and
+`/sys/module/amdttm/parameters/pages_limit` read 16081364 pages: 61.3
+GiB, the default of half of RAM. `loom.args:
+--memory_bytes=83000000000`, the model card's figure for this chip, was a
+77 GiB budget over a 61 GiB ceiling.
+
+Fixed on 2026-12-07 with a grub drop-in on strix
+(`/etc/default/grub.d/60-amd-gtt.cfg`: `amdttm.pages_limit`,
+`amdttm.page_pool_size` and the `ttm.*` pair, all 31457280 pages) and a
+reboot. GTT is now 122880M. Tested the same day with single prompts of
+30k, 92k, 185k, 308k and 462k tokens against one `loom-serve` process:
+all answered correctly, GTT peaked at 73.5 GiB, and the journal had no
+`RESOURCE_EXHAUSTED`. The drop-in was written by hand and is not yet in
+ansible.
+
+With the ceiling out of the way, loom's budget was raised the same day
+from the model card's 83 GB to 96 GiB (`loom.args:
+--memory_bytes=103079215104`), which leaves about 26 GiB of RAM for the
+OS and the other backends. Also by hand; the ansible role does not
+manage `loom.args`.
+
+**There is no context cap.** `models.yaml` briefly carried
+`context_length: 131072` for the main model, sized for the old ceiling;
+it was removed once the ceiling moved. Lemonade reports each model's
+window and Hermes reads it. A cap can be put back per model under
+`providers.snoc-strix.models.<model>.context_length`, which outranks the
+endpoint probe and the cache; `models.yaml` shows where.
+
+**What is left is loom's own budget, and two bugs.** See
+[Known gaps](#known-gaps).
+
+Every auxiliary task goes to the main model (`provider: auto`). That
+choice was made for the 61 GiB ceiling, when a resident 4B was 5 GiB the
+box did not have. With 120 GiB it is no longer forced, and the 4B could
+take the side-calls back for its faster first token; not revisited.
+
+### Fallbacks
+
+Two, in order: the 4B on strix, then the 4B on `snoc-gaming`. The first
+covers `loom-serve` failing while strix is healthy, and shares no backend
+with it. The second covers losing strix. Gaming is someone's PC, off much
+of the time, with 15.2 GB under WSL2; it cannot load the 35B and holds
+nothing but that second fallback.
+
+With `fallback_providers` absent there is no implicit chain, and the
+daily Homelan check failed outright on 2026-12-07 for exactly that
+reason.
 
 ### Reasoning is off for the short side-calls
 
-Every Qwen3 model here is a reasoning model and will think before
+Every Qwen model here is a reasoning model and will think before
 answering, including when the question is "write a six-word title for
-this conversation". Measured on `Qwen3.5-4B-MTP-GGUF` with a real
-title-generation prompt:
+this conversation". Measured in September 2026 on `Qwen3.5-4B-MTP-GGUF`
+with a real title-generation prompt:
 
 | Request | Time | Tokens | Answer |
 | --- | --- | --- | --- |
 | default | 2.84 s | 300 (capped) | *empty — still thinking* |
 | `chat_template_kwargs: {enable_thinking: false}` | 0.27 s | 7 | "Restarting Failed Systemd Unit" |
-| `reasoning_effort: "none"` | 0.20 s | 7 | "Restarting Failed Systemd Unit" |
 | `/no_think` in the prompt | 2.98 s | 300 | *empty — the suffix does nothing* |
 
-So the default is not merely slow, it returns nothing at all: the model
-is still mid-thought when the token cap hits. `models.yaml` sets
-`auxiliary.<task>.extra_body.chat_template_kwargs.enable_thinking:
+So the default is not merely slow, it returns nothing at all. `models.yaml`
+sets `auxiliary.<task>.extra_body.chat_template_kwargs.enable_thinking:
 false` on the tasks that are lookups or formatting (titles, approvals,
-MCP, skills hub, TTS tags, profile describer, session search) and leaves
-it on for the ones that are judgement (compression, triage, kanban
-decomposition, vision, curator, monitor).
+MCP, TTS tags, profile describer) and leaves it on for the ones that are
+judgement (compression, triage, kanban decomposition, vision, curator,
+monitor). The Loom model card documents the same switch, so it carries
+over; it has not been re-measured on Qwen4.
 
-Two wire forms work and one does not. Hermes has its own
-`auxiliary.<task>.reasoning_effort` key which folds into
-`extra_body.reasoning = {"enabled": false}` — an OpenAI-shaped field
-that Lemonade's llama.cpp backend accepts and ignores. The form that
-actually reaches the chat template is `chat_template_kwargs`, and
-`extra_body` is forwarded verbatim, so that is what is configured here.
+### How the provider is named
 
-### Why not an OMNI model
+`providers.snoc-strix`, referenced by its bare key from `model.provider`,
+`delegation.provider` and `fallback_providers`. Three things about that
+schema are not obvious and each has bitten here:
 
-Lemonade serves `LMX-Omni-52B-Halo` and `LMX-Omni-5.5B-Lite`, and
-neither is a distinct model. Both are *composites*: a bundle id whose
-`components` list names other served models, loaded eagerly and
-all-or-nothing.
-
-| Bundle | Components |
-| --- | --- |
-| `LMX-Omni-52B-Halo` | `Qwen3.6-35B-A3B-MTP-GGUF`, `Flux-2-Klein-9B-GGUF`, `Whisper-Large-v3-Turbo`, `kokoro-v1` |
-| `LMX-Omni-5.5B-Lite` | `Qwen3.5-4B-MTP-GGUF`, `SD-Turbo`, `Whisper-Tiny`, `kokoro-v1` |
-
-The LLM inside the large bundle is *exactly* the model already routed
-to, and its STT component is *exactly* the STT already routed to — so
-the bundle offers no better inference, only image generation on the
-side. And neither bundle loads: both fail with `koko failed to start or
-become ready`, because `kokoro-v1` is the broken model and the load is
-all-or-nothing. A bundle also advertises only the `chat` label, where
-the components carry `chat`, `vision`, `tool-calling` and `mtp`.
-
-The one capability a bundle would genuinely add is image generation, and
-that is reachable without one: Lemonade exposes
-`POST /api/v1/images/generations`, images are their own slot category
-(so they cost none of the three LLM slots), and Hermes' `deepinfra`
-image-gen plugin is the one whose `base_url` and model id are both
-user-configurable. Not enabled — nothing here asks for image
-generation — but it is a config edit, not a bundle.
-
-### Things deliberately left unset
-
-- **`model.context_length`.** Lemonade reports context on `/v1/models`;
-  hardcoding it creates a second value to keep in sync with the server's
-  `ctx_size` and Hermes rejects a provider whose advertised context is
-  below `agent.minimum_context_length`.
-- **`model.base_url` / `model.api_key`.** The named custom provider
-  (`custom:lemonade`) supplies both. `apply-model-config.py` actively
-  deletes these if an older config left them behind — a stale second copy
-  of an endpoint or a key is exactly the failure mode below.
+- **`hermes model` and the dashboard write a different shape**:
+  `provider: custom` with a `base_url` and an `api_key` pointing at a
+  variable they mint. `apply-model-config.py` deletes those three keys
+  from `model:` and re-asserts the named provider. See
+  [Credentials](#credentials).
+- **Timeouts are not read from the named entry.** Every named endpoint
+  resolves to the runtime provider id `custom`, and
+  `hermes_cli/timeouts.py` looks up `providers.<runtime id>`. So they
+  live under `providers.custom`, and the fallback's shorter ceiling is
+  per-model there because per-host cannot be expressed.
+- **The legacy `custom_providers:` list is still read** alongside
+  `providers:`. `apply-model-config.py` removes it, and the
+  `custom:lemonade` keys a hand-merge left in `providers:`, one of which
+  had the 35B pointed at `snoc-gaming`.
 
 ### Profiles — there is only `default`
 
@@ -508,11 +530,11 @@ occupied was the bundled skills cache, not user data.
 
 What they did cost was real: five *"shares its telegram credential with
 default"* warnings on every `hermes profile list`, and a fourth model.
-Left alone each one pinned `DeepSeek-Qwen3-8B-GGUF`, so every profile
-invocation evicted one of the three resident models and paid a ~40 s
-cold load. `profile_overrides` in `models.yaml` is what held them to the
-same three, and it is kept (empty) rather than deleted — it is the thing
-that stops a *new* profile from silently becoming that fourth model.
+Left alone each one pinned `DeepSeek-Qwen3-8B-GGUF`, a model nothing
+else used. `profile_overrides` in `models.yaml` is what held them to the
+routed models, and it is kept (empty) rather than deleted — it is the
+thing that stops a *new* profile from silently becoming a second resident
+model.
 
 Two config keys name a profile, and both fail soft in ways worth
 knowing, which is why `models.yaml` sets each to `default` explicitly
@@ -530,8 +552,7 @@ anywhere. One task (`t_1f0802de`, a June smoke test) was assigned to
 on its next run.
 
 To add a profile back: `hermes profile create <name>`, then add it to
-`profile_overrides` in `models.yaml` naming one of the three resident
-models, and re-run `./deploy.sh`. Note that `hermes profile delete` is
+`profile_overrides` in `models.yaml` naming the main model, and re-run `./deploy.sh`. Note that `hermes profile delete` is
 an unrecoverable `rm -rf` — it makes no backup — though it does clean up
 the `~/.local/bin/<name>` alias and any per-profile systemd unit. The
 `default` profile is special-cased and cannot be deleted.
@@ -551,6 +572,15 @@ variables derived from it and a `NO_PROXY` exemption) and
 for the `github` MCP server. The units deliberately do **not** get
 `EnvironmentFile=-%h/.secrets.env`: that file holds seventeen
 credentials, and Hermes has a local shell tool.
+
+**Hermes will make a fourth copy if asked.** Configuring a custom
+endpoint through `hermes model` or the dashboard stores the key under a
+variable of its own, `HERMES_CUSTOM_<host>_<hash>_API_KEY`, and points
+`config.yaml` at that. One appeared in December 2026. It held the right
+key that day and nothing rotates it, which is the September outage with a
+longer name. `models.yaml` names `LEMONADE_API_KEY`, the apply re-asserts
+it, and `sync-secrets.sh` prints a note while such a variable is still in
+`~/.hermes/.env`.
 
 Only the personal GitHub token is projected. `GH_TOKEN_STEBATES_AMDENG`
 is AMD's and stays out of the agent's reach — `sbates130272` is the only
@@ -581,13 +611,15 @@ exemption; the sync script writes one into `~/.hermes/.env`, which
 ## Health checks
 
 [`scripts/lemonade_health.sh`](./scripts/lemonade_health.sh) checks
-reachability, one inference probe, and the GPU host over SSH. It reads
+reachability, one inference probe, and the GPU host over SSH — GTT use
+rather than VRAM, which on a Strix Halo is a 512 MB carve-out that read a
+healthy 29% throughout the December crashes. It reads
 the list of models it expects out of `~/.hermes/config.yaml` rather than
 carrying its own copy, so it cannot drift from the routing table.
 
 [`scripts/service_health.sh`](./scripts/service_health.sh) wraps that
-with the containers, the system units, the Hermes user units, and the
-computer-use driver. It treats a high restart count as a failure, because
+with the containers, the system units, the gateway unit and the
+dashboard port. It treats a high restart count as a failure, because
 a restart-looping unit reports `active` on every sample (Appendix B).
 
 ```bash
@@ -605,22 +637,34 @@ where the agent and its cron jobs call them by absolute path.
 
 Hermes' built-in `computer_use` toolset drives a real GUI — screenshots,
 mouse, keyboard, and an accessibility tree it can read elements out of.
-This box is headless, so [`cua/`](./cua/) supplies the desktop as a
-container and a host shim carries MCP stdio into it with `docker exec`.
-No agent-side code was needed; the toolset already speaks to `cua-driver`.
+This box is headless, and Hermes supplies the desktop itself: the **Bot
+Screen**, an Xvnc + Xfce session per profile on the host, streamed to the
+dashboard and to Hermex, where a person can watch, take control for a
+login or a CAPTCHA, and hand it back. The driver is the `cua-driver`
+Hermes ships and pins.
 
 ```bash
-hermes computer-use doctor                  # both capabilities must say ok
+hermes computer-use status                  # the pinned driver
+hermes computer-use doctor
 hermes -t computer_use -z 'Take a screenshot and tell me what you see'
-http://127.0.0.1:6080/vnc.html              # watch it, view-only
 ```
 
-Actions are approved individually (`permission_mode: standard`), and
-unattended contexts refuse them outright rather than auto-approving — a
-computer-use cron job will not work without a deliberate change. See
-[`cua/README.md`](./cua/README.md) for the transport, the manifest
-rewrite, and the accessibility-bus failure mode that looks like a
-merely-incompetent agent.
+[`computer-use.yaml`](./computer-use.yaml) holds the settings: the
+toolset, the screen geometry (sized for a phone), `auto_start`, and
+`browser.headed`, without which the agent browses headless and the
+screen a person is watching stays empty.
+
+Until December 2026 this repo built its own desktop instead, a container
+under `cua/` reached through a `docker exec` shim. It predated the Bot
+Screen, could not be watched from Hermex or taken over, and is gone.
+**So is the sandbox it was.** `computer_use` now acts on the host as
+`batesste`. That is the same reach the terminal tool has, but the
+allowlisted desktop actions in `approvals.yaml` were granted when they
+were bounded by a container and are not any more.
+
+Unattended contexts still refuse desktop actions outright rather than
+auto-approving — a computer-use cron job will not work without a
+deliberate change.
 
 ## Scheduled jobs
 
@@ -637,8 +681,7 @@ they now land in WhatsApp self-chat, which is why
 `WHATSAPP_HOME_CHANNEL` has to be set.
 
 After changing the default model, run `hermes cron resnap --all` so
-unpinned jobs adopt it. Two jobs are pinned explicitly; both are pinned
-to a model in the resident three.
+unpinned jobs adopt it.
 
 ## Backups
 
@@ -685,12 +728,14 @@ Three things the last one taught:
   `active` well before 8642 and the WhatsApp bridge on 3020 come back, so
   a port check straight after the restart reads as a failure.
 
-The WebUI is updated separately — see [`webui/`](./webui/#updating).
+The December 2026 round (to 0.23.6, config v56, and `hermes gateway
+migrate --backends`) was done without the dry run, and is the reason for
+the warning at the top of this file.
 
 ## Known gaps
 
 - **A commit made from Hermex's Git screen is unsigned**, as is one from
-  the Desktop or Webapp review pane. See
+  the dashboard's review pane. See
   [Signing](#signing-and-where-it-does-not-happen). Untested alternative
   to avoiding the button: `commit.gpgsign` and `user.signingkey` in each
   repository's own `.git/config`, which that route does still read.
@@ -710,13 +755,29 @@ The WebUI is updated separately — see [`webui/`](./webui/#updating).
   broken for months without anything saying so — and all three did.
   `hermes mcp list` is no help: it reports the config, not a connection.
   A `hermes mcp test` sweep belongs in the six-hourly check.
-- **TTS is not local.** Nothing on the Hermes side blocks it: Lemonade
-  serves `POST /api/v1/audio/speech`, and Hermes' built-in `openai` TTS
-  provider takes a configurable `tts.openai.base_url` on both the batch
-  and streaming paths. The blocker is that Lemonade's only TTS model is
-  `kokoro-v1` and loading it fails with `koko failed to start or become
-  ready`. Revisit server-side; the change here is two lines in
-  `models.yaml`.
+- **`loom-serve` crashes at its own budget rather than refusing.** With
+  73 GiB committed against the original 77.3 GiB `--memory_bytes`
+  budget, two ~340k-token prompts sent together took it down in eight
+  seconds: GPU page faults in dmesg and `DATA_LOSS … gpu.event_wait`
+  from the driver. With the budget at 96 GiB the same two prompts both
+  answered correctly, on one process, peaking at 78 GiB. So the budget
+  is a cliff, not a throttle, and it is now 18 GiB further away. Each
+  case was run once, on 2026-12-07. Uncapped, Hermes compresses at about
+  524k tokens; several very long sessions at once is the shape that
+  could still reach it, and a per-model `context_length` is the lever.
+- **Lemonade cannot reload loom after a crash.** The automatic reload
+  that follows a watchdog reset failed twelve times running with
+  `Unexpected positional argument '83000000000'`, as if the reload path
+  splits `--memory_bytes=83000000000` at the `=`. The model stayed down
+  for 35 minutes until a fresh request loaded it, which works. Lemonade
+  2026.50.7; worth reporting upstream.
+- **The first minute after strix boots answers 502.** lemond takes over a
+  minute to listen and the TLS front end is up before it.
+- **Computer use is not sandboxed.** See [Computer use](#computer-use).
+  `computer_use.permission_mode: bounded` with a capability manifest was
+  impossible with the driver in a container and is possible now; untried.
+- **The voice-note fix on strix is not in ansible.** ffmpeg and the
+  `--convert` flag were added by hand; a rebuild loses both, silently.
 - **Audio never reaches a model as audio.** Hermes builds no
   `input_audio` content parts anywhere; every voice path runs STT first
   and injects a plain-text transcript. So a model's native audio-in
@@ -725,6 +786,11 @@ The WebUI is updated separately — see [`webui/`](./webui/#updating).
 ---
 
 ## Appendix A — the dashboard and port 9119
+
+This is history up to November 2026, when the dashboard was its own unit.
+Since 2026-12-06 the gateway holds 9119 and binds it from `webapp.host`,
+so the drop-in below is dormant. The nginx shim and the `tailscale serve`
+entry are unchanged and still in the path.
 
 The stock unit passes `--host 0.0.0.0`, which claimed 9119 on the LAN
 address and the tailnet address as well as loopback. tailscaled needs

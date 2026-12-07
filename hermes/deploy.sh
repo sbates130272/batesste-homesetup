@@ -21,22 +21,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 WORKSPACE_SCRIPTS="${WORKSPACE_SCRIPTS:-$HERMES_HOME/workspace/scripts}"
-UNITS=(hermes-gateway hermes-dashboard hermes-webui)
+# Only the gateway. `hermes gateway migrate --backends` (2026-12-06) moved
+# port 9119 into the gateway process and left hermes-dashboard.service
+# disabled behind a hermes-migrated.conf drop-in; started now it exits 78,
+# so restarting it from here turned every deploy into a reported failure.
+# Its loopback drop-in under systemd/user/ is still installed, and matters
+# again only after `hermes gateway migrate --backends --restore`.
+# hermes-webui was retired in the same week in favour of that dashboard.
+UNITS=(hermes-gateway)
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--skip-key] [--skip-cua] [--no-restart]
+Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
-dashboard loopback drop-in, the credential sync, the computer-use
-sandbox, and the health scripts.
+computer-use and Bot Screen settings, the credential sync, and the
+health scripts.
 
 Options:
   --dry-run     Show what would change without writing anything.
   --skip-key    Do not touch ~/.hermes/.env. Use when the dotfiles
                 git-crypt is locked and the existing key still works.
-  --skip-cua    Do not touch the computer-use container or its shim.
   --no-restart  Leave the units running the old config.
   -h, --help    Show this help message.
 EOF
@@ -45,14 +51,12 @@ EOF
 
 DRY_RUN=false
 SKIP_KEY=false
-SKIP_CUA=false
 RESTART=true
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)    DRY_RUN=true;  shift ;;
         --skip-key)   SKIP_KEY=true; shift ;;
-        --skip-cua)   SKIP_CUA=true; shift ;;
         --no-restart) RESTART=false; shift ;;
         -h|--help)    usage ;;
         *) echo "Error: unknown option '$1'" >&2; usage ;;
@@ -73,18 +77,10 @@ echo "==> Hermes version"
 "${HERMES_HOME}/hermes-agent/venv/bin/python" -m hermes_cli.main --version 2>/dev/null \
     | sed 's/^/    /' || echo "    (could not read version)"
 
-# Two kinds of file live under systemd/user/, and the distinction matters:
-#
-#   *.conf    drop-ins over a unit the Hermes installer generates. The
-#             dashboard's is the example -- the installer regenerates that
-#             unit with --host 0.0.0.0, which takes port 9119 on the tailnet
-#             address tailscaled needs for TLS, and the drop-in survives the
-#             regeneration. See the file itself for the detail.
-#
-#   *.service whole units nothing else owns. hermes-webui is the only one:
-#             it used to be a hand-written system unit in /etc/systemd/system,
-#             tracked nowhere, which is how it drifted from the copy left
-#             behind in the project checkout.
+# What lives under systemd/user/ is drop-ins over units the Hermes
+# installer generates, which survive it regenerating them. A whole
+# *.service file would be installed and enabled too; there are none since
+# hermes-webui was retired.
 echo "==> Installing systemd units and drop-ins..."
 UNIT_CHANGED=false
 while IFS= read -r -d '' src; do
@@ -115,16 +111,6 @@ for unit in "${UNITS[@]}"; do
     fi
 done
 
-# hermes-webui's environment comes from ~/.config/environment.d/50-hermes.conf,
-# which the `systemd` package in the dotfiles installs. Without it the WebUI
-# starts fine and then refuses every git write, which reads as a WebUI bug
-# rather than a missing file -- so say so here instead.
-if [[ ! -e "${HOME}/.config/environment.d/50-hermes.conf" ]]; then
-    echo "    WARNING: ~/.config/environment.d/50-hermes.conf is missing."
-    echo "             hermes-webui will refuse workspace git writes."
-    echo "             Fix: cd ~/.batesste-dotfiles && ./install.sh systemd"
-fi
-
 # ~/.hermes/.env is the third copy of the Lemonade key, after snoc-strix and
 # ~/.secrets.env, and the second copy of the GitHub PAT after the dotfiles.
 # Re-syncing on every deploy is what keeps them from drifting apart the way
@@ -145,23 +131,6 @@ if $DRY_RUN; then
     "${SCRIPT_DIR}/apply-model-config.py" --dry-run | sed 's/^/    /'
 else
     "${SCRIPT_DIR}/apply-model-config.py" | sed 's/^/    /'
-fi
-
-# The config half of computer use rides along with apply-model-config.py
-# above; this is the container, the host shim and HERMES_CUA_DRIVER_CMD.
-# Skipped without docker rather than failed: this script is the one that
-# brings Hermes up on a new box, and the desktop sandbox is optional there.
-if $SKIP_CUA; then
-    echo "==> Skipping computer-use sandbox (--skip-cua)"
-elif ! command -v docker >/dev/null; then
-    echo "==> Skipping computer-use sandbox (docker not installed)"
-else
-    echo "==> Deploying the computer-use sandbox..."
-    if $DRY_RUN; then
-        "${SCRIPT_DIR}/cua/deploy.sh" --dry-run | sed 's/^/    /'
-    else
-        "${SCRIPT_DIR}/cua/deploy.sh" | sed 's/^/    /'
-    fi
 fi
 
 # The agent calls these by absolute path from cron jobs and from chat, so

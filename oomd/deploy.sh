@@ -56,7 +56,7 @@ AVOID_UNITS=(prometheus grafana-server loki alloy)
 
 # Same intent, but these live in the per-user manager under
 # user@1000.service, so their drop-ins go somewhere else entirely.
-USER_AVOID_UNITS=(hermes-gateway hermes-dashboard)
+USER_AVOID_UNITS=(hermes-gateway)
 
 usage() {
     cat <<EOF
