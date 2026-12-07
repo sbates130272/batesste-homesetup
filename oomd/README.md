@@ -44,7 +44,7 @@ oomd/
   user-service.conf      -> /etc/systemd/system/user@.service.d/
   preference-omit.conf   -> ssh, tailscaled
   preference-avoid.conf  -> prometheus, grafana-server, loki, alloy
-                            hermes-gateway, hermes-dashboard (user units)
+                            hermes-gateway (user unit)
   deploy.sh              Install the package and assert all of the above
 ```
 
@@ -75,15 +75,16 @@ userspace stopped responding.
 | --- | --- | --- |
 | `omit` | `ssh`, `tailscaled` | The September incident ended in a power cycle *because there was no way in*. An OOM policy that can kill the last remote shell has optimised for the wrong outcome. |
 | `avoid` | `prometheus`, `grafana-server`, `loki`, `alloy` | Scrapes stopped at 06:30 and the record of the interesting 45 minutes does not exist. Killing the observability first reproduces that blind spot on purpose, every time. |
-| `avoid` | `hermes-gateway`, `hermes-dashboard` | What the node exists to run, and a plausible hog. Transient worker scopes around it get taken first. |
+| `avoid` | `hermes-gateway` | What the node exists to run, and a plausible hog. Transient worker scopes around it get taken first. |
 
 Keep the `omit` list at two. Every unit on it can grow without bound
 and shifts the kill onto something else.
 
 ### Hermes is a user unit
 
-`hermes-gateway` and `hermes-dashboard` live in
-`user@1000.service/app.slice`, not `system.slice`. Their drop-ins go in
+`hermes-gateway` lives in `user@1000.service/app.slice`, not
+`system.slice` (the dashboard is served from the same process since
+December 2026). Its drop-in goes in
 `~/.config/systemd/user/`; one placed in `/etc/systemd/system/` parses,
 deploys, and does nothing. `deploy.sh` handles the two cases
 separately (`USER_AVOID_UNITS`).

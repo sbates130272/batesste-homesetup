@@ -86,10 +86,6 @@ A symlink without the suffix is silently never loaded, with no warning
 from `nginx -t`. `deploy.sh` creates the links with the right name and
 removes anything else, so this cannot drift.
 
-`sites-available/hermes` is kept for reference but is **not** enabled:
-`tailscale serve` reaches hermes directly on `127.0.0.1:8787` and does
-not go through nginx.
-
 Always confirm what is actually loaded with:
 
 ```bash

@@ -16,10 +16,6 @@ DROPIN_DIR="/etc/systemd/system/nginx.service.d"
 # "sites-enabled/*.site", so the .site suffix is load-bearing: a link
 # without it is silently never loaded. Any link in sites-enabled that
 # is not derived from this list is removed -- deployment is a mirror.
-#
-# "hermes" is intentionally absent. tailscale serve reaches hermes
-# directly at 127.0.0.1:8787, bypassing nginx, so the vhost is unused.
-# It is kept in sites-available for reference only.
 ENABLED_SITES=(funnel-gateway prometheus hermes-dashboard)
 
 usage() {

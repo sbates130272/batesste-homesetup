@@ -314,9 +314,9 @@ Restore from S3 on the same or a new machine:
 
 ```bash
 aws s3 cp s3://batesste-hermes-backups/<host>-hermes-backup-<timestamp>.zip ~/
-systemctl --user stop hermes-gateway hermes-dashboard
+systemctl --user stop hermes-gateway
 hermes import ~/<host>-hermes-backup-<timestamp>.zip
-systemctl --user start hermes-gateway hermes-dashboard
+systemctl --user start hermes-gateway
 ```
 
 ### Schedule and retention

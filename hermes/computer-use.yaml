@@ -1,0 +1,69 @@
+# Computer use and the Bot Screen on snoc-beelink.
+#
+# Apply it with ./apply-model-config.py, which merges these keys into
+# ~/.hermes/config.yaml alongside models.yaml and mcp.yaml. Kept separate
+# from models.yaml because it pins no model: what lives here is which
+# toolset is on and where it acts.
+#
+# Everything here is Hermes' own. Until December 2026 this repo carried a
+# desktop of its own under cua/ -- a container with Xvfb and openbox, a
+# host shim that carried MCP stdio into it with `docker exec`, and
+# HERMES_CUA_DRIVER_CMD to point Hermes at the shim. Hermes 0.23 grew both
+# halves: it ships a pinned cua-driver (`hermes computer-use status`) and
+# gives each profile an Xvnc + Xfce screen on the host, the one Hermex
+# shows as "Bot". That screen can be watched and taken over, which the
+# container never could, so the container is gone.
+#
+# What went with it is the sandbox. computer_use now acts on the host, as
+# batesste, with the same reach as the terminal tool. The per-action
+# approvals in approvals.yaml are the only gate.
+
+# The toolset list is replaced wholesale, not appended to (deep_merge
+# replaces lists), so this has to name hermes-cli as well.
+toolsets:
+  - hermes-cli
+  - computer_use
+
+computer_use:
+  # The per-action approval prompts are Hermes', not the driver's:
+  # handle_computer_use calls _request_approval before it constructs a
+  # backend at all, so this key cannot quiet them. approvals.yaml does, by
+  # naming each `cua:<action>:<mode>` scope in command_allowlist.
+  #
+  # `bounded` plus a capability manifest was impossible while the driver
+  # lived in a container (the embedded daemon's socket and the manifest
+  # path were resolved on the wrong side of `docker exec`). With the driver
+  # on the host that obstacle is gone and it is worth trying; it has not
+  # been, so this stays at the mode that is known to work.
+  permission_mode: standard
+
+  # The overlay cursor is a fullscreen always-on-top X window, and on a
+  # screen streamed to a phone it is one more thing to composite.
+  no_overlay: true
+
+  # One resize instead of two: the vision path downscales to 1456 on the
+  # longest edge anyway.
+  max_image_dimension: 1456
+
+  # Xvnc is X11. Left false so a desktop-environment change has to be a
+  # deliberate edit.
+  native_wayland: false
+
+bot_desktop:
+  # The default is 1440x900, and the launcher pins 96 DPI with no config
+  # key for it, so geometry is the only lever on how large things look.
+  # A phone fits the whole screen to its width: 1440 px across ~390 pt is
+  # 0.27x and unreadable; 960 is 0.41x. Kept landscape because it is not
+  # known how Hermex letterboxes a portrait screen. Read once at
+  # `hermes computer-use screen start`, so a running screen keeps its size.
+  geometry: 960x600
+  # The screen stops itself after 30 idle minutes. Without this the next
+  # headed browser launch finds no display and silently goes headless.
+  auto_start: true
+
+browser:
+  # Off by default, and off means `--headless=new` even with the Bot
+  # Screen up: the agent browses, the pages load, and the screen a
+  # person is watching shows an empty desktop. Only this key decides it;
+  # a running screen does not.
+  headed: true
