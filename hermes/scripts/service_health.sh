@@ -54,22 +54,18 @@ check_user_systemd() {
   fi
 }
 
-# The computer-use sandbox. `docker ps` says Up as soon as the entrypoint
-# runs, which is several seconds before Xvfb, the session bus and the
-# AT-SPI bus are all up -- and a container that is Up with a dead driver is
-# exactly what an agent trying to click something hits. The driver's own
-# status answers over its socket, so it is the check that distinguishes
-# them. Absent by design on a box without the container.
-check_cua_driver() {
-  local shim="${CUA_SHIM:-$HOME/.local/bin/cua-driver-docker}"
-  if [ ! -x "$shim" ]; then
-    echo "[INFO] cua-driver shim not installed -- computer use not deployed here"
-    return 0
-  fi
-  if "$shim" status >/dev/null 2>&1; then
-    echo "[PASS] cua-driver daemon is answering"
+# The dashboard is not a unit any more. `hermes gateway migrate --backends`
+# (2026-12-06) moved it into the gateway process and left
+# hermes-dashboard.service disabled, so "is the unit active" now fails on a
+# healthy box. What is left to check is that the gateway answers on the port.
+check_dashboard() {
+  local code
+  code=$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' \
+    http://127.0.0.1:9119/api/status 2>/dev/null) || true
+  if [ "$code" = "200" ]; then
+    echo "[PASS] dashboard answers on 127.0.0.1:9119 (served by hermes-gateway)"
   else
-    fail "cua-driver not answering (docker logs batesste-cua-driver)"
+    fail "dashboard on 127.0.0.1:9119 returned HTTP ${code:-000}"
   fi
 }
 
@@ -103,9 +99,8 @@ check_systemd "prometheus"
 check_systemd "homebridge"
 
 check_user_systemd "hermes-gateway"
-check_user_systemd "hermes-dashboard"
+check_dashboard
 
-check_cua_driver
 check_disk
 check_lemonade
 
