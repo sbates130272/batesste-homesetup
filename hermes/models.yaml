@@ -4,159 +4,152 @@
 # This file is the source of truth for every model decision in
 # ~/.hermes/config.yaml. Apply it with ./apply-model-config.py, which
 # merges these keys into the live config and leaves everything else
-# alone. The rest of config.yaml is machine-managed by the Hermes
-# installer and is deliberately not version-controlled here.
+# alone. The rest of config.yaml is machine-managed by Hermes and is
+# deliberately not version-controlled here.
 #
-# Why these models: see README.md. The short version is that snoc-strix
-# holds three LLMs resident at once (lemonade max_loaded_models: 3), so
-# the whole routing table is built to name exactly three and never a
-# fourth -- a fourth evicts one of the others on every call. As of the
-# 2026-09-16 benchmarks it names two, leaving one slot spare.
+# Why this file has to exist was demonstrated on 2026-12-05. A config
+# rewrite on the way to schema v56 silently dropped mcp_servers,
+# fallback_providers, the kanban profile keys and the context cap, and
+# left a provider entry pointing the 35B at the gaming PC. Nothing
+# errored. Everything below is what that rewrite lost, restated in the
+# schema Hermes 0.23.6 actually reads.
+#
+# THE BINDING CONSTRAINT IS GTT, NOT SLOTS. Until December 2026 this
+# header said the constraint was lemonade's max_loaded_models: 3. With
+# the main model on loom-serve that is no longer what runs out:
+# snoc-strix had 62.8 GiB of GTT, the 35B commits ~34 GiB of weights
+# before a token of context, and loom-serve does not degrade when the
+# driver says RESOURCE_EXHAUSTED -- it exits mid-stream. Nine crashes on
+# 2026-12-06/07 all happened at 60.5-62.8 GiB used. That ceiling was
+# the kernel's default (half of RAM) and was raised to 120 GiB on
+# 2026-12-07, which removed the crashes at that level. The routing table
+# still names ONE resident LLM: loom's own budget is the limit now.
 #
 # THE TWO HOSTS ARE NOT INTERCHANGEABLE, and not because of speed:
 #
 #   snoc-strix    always on. Everything on the critical path lives here.
-#   snoc-gaming   someone's gaming PC, powered off much of the time.
-#                 Faster when it is up (1.4-1.8x on generation), but an
-#                 intermittent host can only ever hold work that is
-#                 allowed to fail. That means fallback, and nothing else.
+#   snoc-gaming   someone's gaming PC, powered off much of the time, and
+#                 15.2 GB of RAM under WSL2 -- it cannot load the 35B at
+#                 all. An intermittent host can only ever hold work that
+#                 is allowed to fail. That means fallback, nothing else.
 #
-# So the second server buys availability, not throughput. Routing any
-# hot-path role to the faster box would trade a permanent dependency for
-# an intermittent one, which is a straight downgrade no matter how fast
-# it is on the days it is up.
-#
-# Keys are never stored here. custom_providers[].key_env names an
-# environment variable and sync-lemonade-key.sh fills it in.
-#
-# Throughput figures in the comments below are measured, not vendor
-# claims: `lemonade bench --scenarios all --runs 3`, rocm backend,
-# 2026-09-16. Where a comment cites a number, it is the chat-short mean
-# on snoc-strix unless it says otherwise.
+# Keys are never stored here. providers.<name>.key_env names an
+# environment variable and sync-secrets.sh fills it in.
 
 model:
-  # Fastest model measured on this box *and* the largest and newest. MTP
-  # speculative decoding is what makes that possible. The "74 vs 52
-  # tok/s" this comment used to claim was verified on 2026-09-16 and is
-  # if anything conservative: 72.3-91.9 with MTP against 47.7-52.4
-  # without, across six scenarios.
-  #
-  # The cost MTP does carry, and which was previously unrecorded: it
-  # makes TTFT ~30% worse (257ms vs 195ms here). Speculative decoding
-  # does extra work up front to win it back over the generation. That is
-  # a good trade for a main-model turn and a bad one for a 20-token
-  # side-call -- see the auxiliary block.
-  default: Qwen3.6-35B-A3B-MTP-GGUF
-  provider: custom:lemonade
-  # base_url, api_key and context_length are deliberately absent. The
-  # named provider below supplies the first two, and Lemonade reports
-  # the third on /v1/models, so hardcoding it here only creates a second
-  # value to keep in sync with the server's ctx_size.
-  supports_vision: true
+  # Qwen4-35B-A3B served by loom-serve rather than llama.cpp. The model
+  # card measures 87.6-96.3 tok/s decode on a Strix Halo at 85 W, about
+  # twice llama.cpp ROCm on the same GGUF. Those are the vendor's DevLab
+  # numbers, not measured here -- the September figures this comment
+  # used to cite were for Qwen3.6 and that model is no longer on strix.
+  default: Qwen4-35B-A3B-Loom
+  # A named entry under providers:, by its bare key. base_url, api_key
+  # and context_length are deliberately absent from this block and
+  # apply-model-config.py deletes them if they reappear: `hermes model`
+  # writes provider: custom plus a base_url and an api_key pointing at a
+  # generated HERMES_CUSTOM_<host>_<hash>_API_KEY variable, which is a
+  # fourth copy of the Lemonade key that sync-secrets.sh does not
+  # rotate. That is the September 401 outage waiting to happen again.
+  provider: snoc-strix
 
 providers:
-  custom:lemonade:
-    # A cold model load is ~40s and a long agent turn can run minutes.
-    request_timeout_seconds: 600
-    stale_timeout_seconds: 600
-  custom:lemonade-gaming:
-    # Deliberately much shorter than strix's 600. This host is often
-    # powered off, and it is only ever reached as a fallback -- i.e.
-    # when a turn has already failed once and the user is waiting. The
-    # timeout here is the ceiling on how long a dead machine can stall
-    # that turn, so it is set to "long enough for a real answer from a
-    # 4B" rather than "long enough for a cold 35B load".
-    request_timeout_seconds: 180
-    stale_timeout_seconds: 180
-
-custom_providers:
-  - name: lemonade
-    base_url: https://snoc-strix.fold-leaffish.ts.net:13305/v1
+  snoc-strix:
+    api: https://snoc-strix.fold-leaffish.ts.net:13305/v1
     key_env: LEMONADE_API_KEY
-    api_mode: chat_completions
-    model: Qwen3.6-35B-A3B-MTP-GGUF
-    # Only the models this deployment actually routes to. Lemonade
-    # serves 43; listing the other 40 here would just rot.
+    transport: chat_completions
+    default_model: Qwen4-35B-A3B-Loom
+    # Only the models this deployment routes to. Hermes adds the rest of
+    # what the server lists when it discovers them; that is its business.
+    #
+    # No context_length on any of them, deliberately. Lemonade reports
+    # each model's window on /v1/models and Hermes reads it from there,
+    # so a number here is a second copy to keep in sync. Loom in
+    # particular needs no context setting: it serves the full 1,048,576
+    # given the memory, and since 2026-12-07 strix has it (GTT raised
+    # from 61 to 120 GiB; a single 461k-token prompt ran at 73 GiB).
+    #
+    # A cap can be put back per model, and this is where it goes:
+    #
+    #     Qwen4-35B-A3B-Loom:
+    #       context_length: 262144
+    #
+    # It outranks both the endpoint probe and context_length_cache.yaml.
+    # What it changes in practice is when Hermes compresses: 75% of the
+    # window below 512K, 50% at or above it. Uncapped, that is about
+    # 524k tokens. Loom's own --memory_bytes budget on strix is the
+    # limit that remains -- see README.md.
     models:
-      Qwen3.6-35B-A3B-MTP-GGUF:
-        context_length: 65536
+      Qwen4-35B-A3B-Loom:
         supports_vision: true
       Qwen3.5-4B-MTP-GGUF:
-        context_length: 65536
         supports_vision: true
 
   # snoc-gaming. Same key today (Prometheus points both scrape jobs at
   # one credentials_file, so the key must stay shared until that moves).
   #
-  # ONE model only, and not for tidiness: gaming runs lemonade's default
-  # max_loaded_models of 1 against strix's 3, so a second name here would
-  # evict the first on every call. It also has a 15.2 GB RAM ceiling
-  # (WSL2 default of half the Windows RAM), and lemonade filters out
-  # anything over 80% of that -- so the 35B and the 30B are not merely
-  # slow to load there, they are refused outright.
-  - name: lemonade-gaming
-    base_url: https://snoc-gaming.fold-leaffish.ts.net:13305/v1
+  # ONE model only: gaming runs lemonade's default max_loaded_models of
+  # 1, so a second name here would evict the first on every call, and
+  # lemonade refuses anything over 80% of its 15.2 GB outright.
+  snoc-gaming:
+    api: https://snoc-gaming.fold-leaffish.ts.net:13305/v1
     key_env: LEMONADE_API_KEY
-    api_mode: chat_completions
-    model: Qwen3.5-4B-MTP-GGUF
+    transport: chat_completions
+    default_model: Qwen3.5-4B-MTP-GGUF
     models:
       Qwen3.5-4B-MTP-GGUF:
-        context_length: 65536
         supports_vision: true
+
+  # Timeouts live here and not on the two entries above, because of how
+  # Hermes looks them up: every named endpoint resolves to the runtime
+  # provider id `custom`, and timeouts are read from providers.<runtime
+  # id>. A timeout written under snoc-strix is silently never consulted.
+  custom:
+    # A cold loom load is ~12s once compiled, but the first load after a
+    # package update recompiles, and a long agent turn can run minutes.
+    request_timeout_seconds: 600
+    stale_timeout_seconds: 600
+    models:
+      # The 4B is only ever reached as a fallback -- a turn has already
+      # failed once and the user is waiting -- and one of its two homes
+      # is a machine that is often powered off. This is the ceiling on
+      # how long a dead host can stall that turn. Per-model because
+      # per-host is not expressible (see above), and it works out the
+      # same: nothing else calls the 4B.
+      Qwen3.5-4B-MTP-GGUF:
+        timeout_seconds: 180
+        stale_timeout_seconds: 180
 
 # Two fallbacks, in this order, because there are two different failures
 # to cover and one entry cannot cover both.
 #
-#   1. same host, different weights -- covers a model-level failure
-#      (failed load, a bad response, an evicted slot) while strix itself
-#      is healthy. This is the common case, and it is why a same-host
-#      fallback is worth keeping rather than replacing.
+#   1. same host, different backend -- covers loom-serve itself failing
+#      (a crash, a bad package update, a watchdog reset loop) while
+#      strix is healthy. The 4B runs on llama.cpp, so it shares nothing
+#      with the thing that just broke. It is not resident; it loads on
+#      demand, into the memory the dead loom-serve gave back.
 #
-#   2. different host -- covers losing strix entirely. Until 2026-09-16
-#      this file had no such entry: the only fallback pointed at
-#      custom:lemonade, the same machine as the primary, so the one
-#      failure a fallback exists for was the one it could not survive.
+#   2. different host -- covers losing strix entirely.
 #
 # Ordering matters. If strix is down, (1) fails fast against a dead host
-# and (2) is reached; if strix is up and only the model failed, (2) is
-# never consulted and gaming's being powered off costs nothing.
+# and (2) is reached; if strix is up and only loom failed, (2) is never
+# consulted and gaming's being powered off costs nothing.
 #
-# Both use the 4B rather than the 30B coder. A fallback's job is to
-# answer at all, and the 4B is the most reliable model measured here --
-# clean across all six scenarios on strix, where the coder emits a
-# single token on code-debug and fails multi-turn outright.
+# Absent, there is no implicit chain: Hermes refuses to guess another
+# provider. The 2026-12-05 rewrite dropped this key, and the daily
+# Homelan check failed outright on 2026-12-07 with "model is
+# unavailable" when either entry would have answered it.
 fallback_providers:
-  - provider: custom:lemonade
+  - provider: snoc-strix
     model: Qwen3.5-4B-MTP-GGUF
-  - provider: custom:lemonade-gaming
+  - provider: snoc-gaming
     model: Qwen3.5-4B-MTP-GGUF
 
-# Subagents used to get Qwen3-Coder-30B-A3B-Instruct on the strength of
-# "72 tok/s, within noise of the main model". The 2026-09-16 benchmarks
-# do not support that and the coder is now gone from this deployment:
-#
-#   code-short          73.7 tok/s   vs the 35B MTP's 91.9
-#   code-explain        72.3 tok/s   vs 81.6
-#   code-debug          emits ONE token, on both rocm and HRX
-#   context-multi-turn  fails 3/3, where the 35B passes
-#
-# So it was ~20% slower on the coding work it existed for, with two of
-# six scenarios unusable. Subagents do file-editing and shell work and
-# are the least supervised thing here, which is the worst place to keep
-# a model that silently returns one token.
-#
-# Pointing delegation at the default model is faster, strictly more
-# reliable, and costs no memory -- it is already resident. Dropping the
-# coder is what takes this deployment from three resident models to two.
-#
-# What this does NOT settle: whether the coder is *better at coding*
-# when it works. A throughput benchmark cannot answer that. If a
-# quality regression shows up in subagent work, the thing to re-test is
-# output quality on real tasks, not tok/s -- but a model that fails
-# multi-turn is a poor bet for subagents either way.
+# Subagents get the main model. It is resident, so it costs no memory,
+# and a second model for delegation is exactly the GTT this box does not
+# have.
 delegation:
-  provider: custom:lemonade
-  model: Qwen3.6-35B-A3B-MTP-GGUF
+  provider: snoc-strix
+  model: Qwen4-35B-A3B-Loom
 
 # Both keys name a profile, and a name that no longer exists fails soft
 # in two different ways: orchestrator_profile silently falls back to the
@@ -168,126 +161,82 @@ kanban:
   orchestrator_profile: default
   default_assignee: default
 
-# Second resident model. Every short side-call -- titles, summaries,
-# triage, approvals -- goes to the 4B so it never queues behind a
-# main-model turn. It is vision-capable, which matters for the vision
-# task below.
+# Every side-call goes to the main model: `provider: auto` with an empty
+# model is how Hermes spells that.
 #
-# The MTP variant is the same weights as Qwen3.5-4B-GGUF with
-# multi-token prediction. The claimed "85.5 vs 56.9 tok/s" measured as
-# 90.3 vs 55.9 on 2026-09-16 -- accurate. Tool-calling and vision both
-# verified.
+# Until December 2026 these all named Qwen3.5-4B-MTP as a second
+# resident model, for its TTFT (172ms against the 35B's 257ms). That
+# trade has reversed. A resident 4B is ~5 GiB of GTT on a box whose
+# failure mode is running out of GTT, and the first thing it would
+# evict is headroom for the main model's context. One model, one queue.
 #
-# Two findings that argue about this block but do not change it:
-#
-# 1. The throughput case for a small aux model has mostly evaporated.
-#    The 35B-A3B MTP does 85.5 tok/s against this 4B's 90.3 -- a 5% gap,
-#    because only ~3B of its parameters are active per token. What the
-#    4B still wins is TTFT (172ms vs 257ms), and side-calls are short
-#    enough that time-to-first-token is most of their wall clock. That
-#    is now the reason to keep it, not tok/s. Consolidating onto the 35B
-#    would free ~4.5 GB and a slot for a ~5% throughput cost and a
-#    meaningfully worse feel.
-#
-# 2. These tasks are the single best fit for snoc-gaming on paper --
-#    short, bursty, parallel, and it runs this exact model at 133-166
-#    tok/s against strix's 92-102. They stay on strix anyway, for two
-#    reasons. Gaming's TTFT is 1148ms against strix's 175ms, a flat
-#    ~1150ms floor that does not vary with prompt size and would
-#    dominate every short call; and aux tasks run on every turn, so
-#    pointing them at a machine that is usually powered off would make
-#    the common path depend on the intermittent host. Fallback is the
-#    only role an intermittent box can safely hold.
+# What this costs: a title or an approval now queues behind a
+# main-model turn instead of running beside it. If that shows up as
+# lag, the answer is to raise GTT on strix and bring the 4B back, not
+# to bring it back first.
 auxiliary:
   _default: &aux
-    provider: custom:lemonade
-    model: Qwen3.5-4B-MTP-GGUF
-  # Qwen3.5 is a reasoning model and thinks before every answer,
-  # including "write a six-word title". Left on, title_generation spent
-  # 2.8s and hit the 300-token cap still thinking, returning an empty
-  # string; off, it answers in 0.27s and 7 tokens. Hermes forwards
-  # extra_body verbatim, and chat_template_kwargs is the form Lemonade's
-  # llama.cpp backend acts on -- the OpenAI-shaped reasoning_effort is
-  # accepted and ignored. Applied only to the tasks that are lookups or
-  # formatting; the ones below that exercise judgement keep thinking.
+    provider: auto
+    model: ''
+  # Qwen4 is a reasoning model and thinks before every answer, including
+  # "write a six-word title". Hermes forwards extra_body verbatim, and
+  # chat_template_kwargs is the form both loom-serve and llama.cpp act
+  # on (the loom model card documents it). Applied only to the tasks
+  # that are lookups or formatting; the ones that exercise judgement
+  # keep thinking.
   vision: {<<: *aux, timeout: 120, download_timeout: 30}
-  web_extract: {<<: *aux, timeout: 360}
   compression: {<<: *aux, timeout: 120}
-  skills_hub:
+  approval:
     <<: *aux
     timeout: 30
     extra_body: &nothink {chat_template_kwargs: {enable_thinking: false}}
-  approval: {<<: *aux, timeout: 30, extra_body: *nothink}
   mcp: {<<: *aux, timeout: 30, extra_body: *nothink}
   title_generation: {<<: *aux, timeout: 30, extra_body: *nothink}
   tts_audio_tags: {<<: *aux, timeout: 30, extra_body: *nothink}
+  profile_describer: {<<: *aux, timeout: 60, extra_body: *nothink}
   triage_specifier: {<<: *aux, timeout: 120}
   kanban_decomposer: {<<: *aux, timeout: 180}
-  profile_describer: {<<: *aux, timeout: 60, extra_body: *nothink}
-  session_search: {<<: *aux, timeout: 30, extra_body: *nothink}
-  # The curator rewrites memory files and the monitor watches long runs.
-  # Both are judgement calls rather than lookups, so they get the main
-  # model despite being "auxiliary".
-  curator:
-    provider: custom:lemonade
-    model: Qwen3.6-35B-A3B-MTP-GGUF
-    timeout: 600
-  monitor:
-    provider: custom:lemonade
-    model: Qwen3.6-35B-A3B-MTP-GGUF
-    timeout: 60
+  curator: {<<: *aux, timeout: 600}
+  monitor: {<<: *aux, timeout: 60}
+  # web_extract, session_search and skills_hub used to be listed here.
+  # 0.23.6 makes no auxiliary call for any of them and ignores the
+  # blocks, so they are gone rather than left to look meaningful.
 
-# Speech-to-text runs on the Strix GPU rather than the beelink CPU.
-# Lemonade counts transcription models in their own pool, so this costs
-# none of the three LLM slots. STT_OPENAI_BASE_URL and
-# VOICE_TOOLS_OPENAI_KEY are set by sync-lemonade-key.sh.
-stt:
-  enabled: true
+# Image generation, on strix's SD-Turbo through Hermes' `openai` image
+# provider. Until 2026-12-07 there was no image_gen block at all: the
+# toolset showed as enabled and had nothing to call.
+#
+# Images are their own Lemonade slot category and sd-cpp loads on demand,
+# so this is not a second resident LLM. A model id Hermes does not
+# recognise is sent verbatim with no `quality` field, which is what
+# sd-cpp wants. Measured 2026-12-07: 512x512 in 5.1s including the load.
+image_gen:
   provider: openai
   openai:
-    model: Whisper-Large-v3-Turbo
+    model: SD-Turbo
+    base_url: https://snoc-strix.fold-leaffish.ts.net:13305/v1
+    key_env: LEMONADE_API_KEY
 
-# Text-to-speech stays on Edge. Lemonade serves kokoro-v1 and it is the
-# obvious local answer, but as of 2026-09-15 loading it fails on
-# snoc-strix with "koko failed to start or become ready". Revisit when
-# that is fixed server-side; the change is tts.provider plus a base_url.
-tts:
-  provider: edge
+# Speech is in voice.yaml, which is merged after this file.
 
 agent:
-  # Both Lemonade hosts are configured with ctx_size 65536, so nothing
-  # served here can offer more. Asking for more makes Hermes reject the
-  # provider.
-  #
-  # snoc-gaming had no config.json at all until 2026-09-16 and ran on
-  # defaults. If it is ever rebuilt and comes back on a default ctx_size
-  # below this floor, Hermes will reject it and the cross-host fallback
+  # The floor a provider's advertised context must clear, or Hermes
+  # rejects it. snoc-gaming serves 65536; if it is ever rebuilt and
+  # comes back on a default ctx_size below this, the cross-host fallback
   # silently stops existing -- a failure that only shows up on the day
-  # strix is down. The lemonade_setup role should pin ctx_size on both
-  # hosts for that reason.
-  #
-  # Raising the window is nearly free, which was not obvious: measured
-  # at ctx 4096 vs 32768 on the same host and model, throughput and TTFT
-  # are identical within noise (largest gap 2.6%, favouring the larger).
-  # It costs VRAM, not time -- 4.47 GB to 5.19 GB for 8x the window.
+  # strix is down.
   minimum_context_length: 32768
 
 # Profiles are separate agents with their own config.yaml under
 # ~/.hermes/profiles/<name>/, and they inherit nothing from the above --
-# so each one that exists has to be held to the same models, or it names
-# another and evicts a resident one on every invocation. There is now
-# one spare slot of the three, so a profile could name a third model
-# without eviction -- but only one, and only on strix.
+# so each one that exists has to be held to the same model, or it names
+# another and spends GTT the main model needs.
 #
-# There are none. assistant, finance, ops, orchestrator and research were
-# created in June 2026 and never used: zero sessions and zero messages in
-# every state.db, empty cron directories, and "memories" that were
-# byte-identical seed copies of the default template. They were deleted
-# on 2026-09-15, leaving `default` as the only agent.
+# There are none: the five created in June 2026 were never used and were
+# deleted on 2026-09-15, leaving `default` as the only agent.
 #
-# The machinery below is kept rather than deleted because it is what
-# stops a new profile from silently becoming a fourth model.
-# apply-model-config.py reads this key, applies it to each named profile,
-# and strips it before writing the main config; an empty map is a no-op
-# and a name with no config.yaml is skipped with a message.
+# The machinery is kept because it is what stops a new profile from
+# silently becoming a second resident model. apply-model-config.py reads
+# this key, applies it to each named profile, and strips it before
+# writing the main config; an empty map is a no-op.
 profile_overrides: {}

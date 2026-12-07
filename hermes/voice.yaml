@@ -10,27 +10,58 @@
 stt:
   enabled: true
 
-  # NOT the remote endpoint. STT_OPENAI_BASE_URL points the `openai` provider
-  # at lemonade on snoc-strix, which answers /audio/transcriptions but cannot
-  # decode what hermes uploads: WhatsApp voice notes are Opus-in-Ogg, and the
-  # one retry hermes has transcodes to m4a (hardcoded in
-  # tools/transcription_audio.py), which fails the same way. Every voice note
-  # came back `500 failed to read audio data` and reached the model as
-  # "[voice message could not be transcribed automatically]" -- so the model
-  # answered the existence of an audio file rather than anything that was said.
+  # Whisper-Large-v3-Turbo on snoc-strix, through the `openai` provider.
   #
-  # faster-whisper decodes Opus natively, which removes the container problem
-  # instead of negotiating with it. Installed lazily on first use.
-  provider: local
+  # This was `local` (faster-whisper on the beelink) from September to
+  # December 2026, because strix could not decode what hermes uploads:
+  # WhatsApp voice notes are Opus-in-Ogg, the one retry hermes has
+  # transcodes to m4a (hardcoded in tools/transcription_audio.py), and
+  # lemonade's whisper-server reads neither. Every voice note came back
+  # `500 failed to read audio data` and reached the model as "[voice
+  # message could not be transcribed automatically]" -- so the model
+  # answered the existence of an audio file rather than anything said.
+  #
+  # Fixed server-side on 2026-12-07: ffmpeg installed on strix and
+  # `whispercpp.args: --convert` in lemonade's config.json, which makes
+  # whisper-server transcode whatever arrives. Ogg, m4a and mp3 all
+  # transcribe now, in 0.5-1.7s against 8.9s for local `base`, and with
+  # the large model instead of the small one.
+  #
+  # IF VOICE NOTES GO QUIET AGAIN, look there first. The failure is
+  # silent on this side (see above), and both halves of the fix live on
+  # another machine: an ffmpeg that goes missing in a rebuild, or a
+  # config.json regenerated without the flag, puts it straight back.
+  # `provider: local` is the way back and needs nothing from strix.
+  #
+  # The URL and key are not here. With a public base_url and no api_key
+  # in config, hermes ignores stt.openai.base_url and reads
+  # STT_OPENAI_BASE_URL and VOICE_TOOLS_OPENAI_KEY from the environment;
+  # sync-secrets.sh writes both.
+  provider: openai
+  openai:
+    model: Whisper-Large-v3-Turbo
   local:
-    # `base` is accurate on clear dictation and cheap on a 20-second clip.
-    # Raise to `small` if longer or noisier notes come back sloppy.
+    # Kept for the fallback above. `base` is accurate on clear dictation
+    # and cheap on a 20-second clip.
     model: base
     language: ''
 
 tts:
-  # Edge needs no API key and no local model, which is what makes it the right
-  # default here: nothing to rotate and nothing to keep resident.
-  provider: edge
+  # Kokoro on snoc-strix, through Hermes' OpenAI-compatible TTS provider.
+  # Until December 2026 this was Edge, because loading kokoro-v1 failed
+  # server-side with "koko failed to start or become ready". It loads now
+  # (lemonade 2026.50.7; first successful /audio/speech on 2026-12-05).
+  #
+  # Kokoro runs on the CPU there, so it costs no GTT and does not compete
+  # with the main model. The key is VOICE_TOOLS_OPENAI_KEY, which
+  # sync-secrets.sh writes from LEMONADE_API_KEY; there is no TTS base-URL
+  # environment variable, so the URL has to be here.
+  #
+  # To fall back: `provider: edge`. The edge block below is kept for that.
+  provider: openai
+  openai:
+    base_url: https://snoc-strix.fold-leaffish.ts.net:13305/v1
+    model: kokoro-v1
+    voice: af_heart
   edge:
     voice: en-US-AriaNeural

@@ -2,7 +2,7 @@
 """Merge this repo's Hermes config overlays into ~/.hermes/config.yaml.
 
 Five files, each owning one decision: models.yaml the model routing,
-mcp.yaml the MCP servers, cua/hermes-config.yaml the computer-use toolset,
+mcp.yaml the MCP servers, computer-use.yaml the computer-use toolset and Bot Screen,
 approvals.yaml the permanent approval allowlist, voice.yaml the STT and
 TTS providers.
 
@@ -44,20 +44,28 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("PyYAML is required: pip install pyyaml")
 
-# Keys under model: that the named custom provider supplies instead.
-# Present in older configs; removed on apply.
+# Keys under model: that the named provider supplies instead. `hermes
+# model` and the dashboard write them back; removed on apply.
 MODEL_KEYS_TO_DROP = ("base_url", "api_key", "context_length")
 
+# Dead ways of naming an endpoint, removed on apply. The legacy list is
+# still *read* by 0.23.6 alongside providers:, so leaving it behind means
+# two definitions of one endpoint. The `custom:`-prefixed keys are what a
+# hand-merge of that list into providers: left on 2026-12-05 -- one of
+# them pointed the 35B at snoc-gaming.
+TOP_LEVEL_KEYS_TO_DROP = ("custom_providers",)
+PROVIDER_KEYS_TO_DROP = ("custom:lemonade", "custom:lemonade-gaming")
+
 # Pushed down into every profile so they route through the same endpoint
-# and the same three resident models as the main agent.
-PROFILE_SHARED_KEYS = ("providers", "custom_providers", "agent")
+# and the same resident model as the main agent.
+PROFILE_SHARED_KEYS = ("providers", "agent")
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_CONFIG = pathlib.Path.home() / ".hermes" / "config.yaml"
 DEFAULT_PROFILES = pathlib.Path.home() / ".hermes" / "profiles"
 DEFAULT_MODELS = HERE / "models.yaml"
 DEFAULT_MCP = HERE / "mcp.yaml"
-DEFAULT_COMPUTER_USE = HERE / "cua" / "hermes-config.yaml"
+DEFAULT_COMPUTER_USE = HERE / "computer-use.yaml"
 DEFAULT_APPROVALS = HERE / "approvals.yaml"
 DEFAULT_VOICE = HERE / "voice.yaml"
 
@@ -127,9 +135,20 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
             config[key] = {}
     deep_merge(config, overlay)
 
+    # Hermes keeps this list sorted and rewrites it whenever an approval is
+    # answered "always". Written in approvals.yaml's own order, every apply
+    # after that showed forty lines of diff that changed nothing.
+    if isinstance(config.get("command_allowlist"), list):
+        config["command_allowlist"] = sorted(config["command_allowlist"])
+
     # The named provider owns the endpoint and credentials now.
     for key in MODEL_KEYS_TO_DROP:
         config.get("model", {}).pop(key, None)
+    for key in TOP_LEVEL_KEYS_TO_DROP:
+        config.pop(key, None)
+    if isinstance(config.get("providers"), dict):
+        for key in PROVIDER_KEYS_TO_DROP:
+            config["providers"].pop(key, None)
 
     if config == before:
         print(f"{label} already matches models.yaml -- nothing to do")
@@ -176,9 +195,8 @@ def main():
 
     # Merged, not replaced: unlike mcp_servers there is no set to prune
     # here, and `toolsets` is a list, which deep_merge replaces anyway.
-    # Also not pushed down to profiles -- the driver is one container with
-    # one desktop, and a second profile driving it would be two agents
-    # fighting over the same mouse.
+    # Also not pushed down to profiles -- each profile gets a Bot Screen
+    # of its own, and whether it should is that profile's decision.
     if args.computer_use.exists():
         deep_merge(desired, yaml.safe_load(args.computer_use.read_text()) or {})
 
@@ -205,10 +223,11 @@ def main():
         # supports_vision follows the model the profile actually uses, not
         # the main agent's: claiming vision on a text-only model makes
         # Hermes send image_url parts the endpoint will reject.
-        served = (desired.get("custom_providers") or [{}])[0].get("models") or {}
+        provider = desired.get("model", {}).get("provider", "snoc-strix")
+        served = ((desired.get("providers") or {}).get(provider) or {}).get("models") or {}
         overlay["model"] = {
             "default": model,
-            "provider": desired.get("model", {}).get("provider", "custom:lemonade"),
+            "provider": provider,
             "supports_vision": bool((served.get(model) or {}).get("supports_vision")),
         }
         changed |= apply_to(path, overlay, f"profiles/{name}/config.yaml", args.dry_run)
@@ -216,7 +235,7 @@ def main():
     if args.dry_run:
         print("\n--dry-run: no changes written")
     elif changed:
-        print("restart to pick it up: systemctl --user restart hermes-gateway hermes-dashboard")
+        print("restart to pick it up: systemctl --user restart hermes-gateway")
     return 0
 
 
