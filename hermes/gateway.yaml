@@ -1,0 +1,66 @@
+# The gateway's own listeners and add-ons on snoc-beelink.
+#
+# Apply it with ./apply-model-config.py. Until December 2026 nothing in
+# this repo owned any of these keys. They were written into
+# ~/.hermes/config.yaml by `hermes gateway migrate --backends`, by
+# `hermes config set` and by hand, and the 2026-12-05 rewrite showed
+# what happens to keys with no other home.
+#
+# Nothing here is a credential. The dashboard's username, password hash
+# and session secret stay in config.yaml and out of this repository.
+
+# The Webapp the gateway serves since the backend migration. Loopback
+# only: `tailscale serve :9119` is the way in, and public_url is both the
+# sign-in gate's trigger and the one hostname the listener accepts
+# besides loopback. Hermex and a browser must use exactly this address.
+webapp:
+  enabled: true
+  host: 127.0.0.1
+  port: 9119
+  public_url: https://snoc-beelink.fold-leaffish.ts.net:9119
+
+# The gateway reads webapp.public_url and ignores this one. It is kept in
+# step because the standalone `hermes dashboard` reads it, and because it
+# is the key Hermex's own setup text names.
+dashboard:
+  public_url: https://snoc-beelink.fold-leaffish.ts.net:9119
+
+# Grafana owns 3000, the bridge's default. Without this the bridge dies
+# with EADDRINUSE on every start and WhatsApp never connects.
+platforms:
+  whatsapp:
+    extra:
+      bridge_port: 3020
+
+# What the model is told about the Hermex client, so it sends files with
+# MEDIA: instead of describing a path.
+platform_hints:
+  gui:
+    append: >-
+      You are chatting with the user through Hermex, a native iPhone app
+      for Hermes. Markdown renders. To send the user a file from this
+      machine, write MEDIA:/absolute/path/to/file in your reply: images
+      show inline, audio plays in the chat, video opens from a tile, and
+      any other file arrives as a file the user can save or share. Send
+      the file rather than asking the user to open a path. Hermex has no
+      tours, tips, panes or layouts: don't call gui_tour or show_tip;
+      set_theme changes only light, dark and the accent.
+
+# Appended to plugins.enabled if missing, never replacing it: Hermes adds
+# its own defaults to that list on update.
+#
+#   hermes-talk                  OpenAI Realtime speech-to-speech. Leaves
+#                                the tailnet.
+#   hermes-whatsapp-voice        Gemini Live calls over WhatsApp. Leaves
+#                                the tailnet. Enabled but not working as
+#                                of 2026-12-10: the sidecar was never
+#                                paired. Its owner_number setting is a
+#                                phone number and stays out of this file.
+#   hermes-mobile-app-connector  Push and device tools for the mobile app.
+#
+# Enabling is not installing. See README.md for the pinned revisions.
+plugins:
+  enabled:
+    - hermes-talk
+    - hermes-whatsapp-voice
+    - hermes-mobile-app-connector
