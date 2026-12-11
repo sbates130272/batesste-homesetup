@@ -37,6 +37,42 @@ wants to review in a diff.
 address away from YAML in 2026.9 and left it nowhere else to live. See
 [below](#why-the-bind-address-is-in-storage-of-all-places).
 
+Floors and areas are a second, smaller exception, and a different kind:
+the repo names them without owning the file they are stored in.
+[`apply-inventory.py`](./apply-inventory.py) reads
+[`../house/inventory.yaml`](../house/inventory.yaml) and asks the
+running instance, over the WebSocket API the UI itself uses, to create
+the areas that are missing and correct the ones that differ. It leaves
+aliases alone, and an icon is set only for a room the inventory gives
+one; an icon chosen in the app for any other room stays. It also puts
+the plug sensors below into the area of the room each plug is in.
+
+It deletes nothing unless asked. `--prune-empty` removes areas that are
+not in the inventory and hold no device and no entity, which is how the
+three areas onboarding creates, and the ones an integration suggests,
+stop sitting beside the real rooms.
+
+```bash
+export HOMEASSISTANT_TOKEN=...          # or --token-file
+./apply-inventory.py                    # dry run: prints the plan
+./apply-inventory.py --apply
+./apply-inventory.py --prune-empty      # dry run of the deletions too
+```
+
+`deploy.sh` runs it after the container is up when
+`HOMEASSISTANT_TOKEN` is in its environment, and prints the command
+when it is not. It does not go looking for a token.
+
+[`packages/`](./packages/) is the third thing this repo holds, and the
+only one that is generated. `house.yaml` is written by
+[`../house/render.py`](../house/render.py) and gives each Emporia plug
+a power sensor and an on/off sensor, read once a minute from
+`emvue-exporter` on this host. `deploy.sh` installs the directory as a
+mirror, refuses to deploy a package the inventory no longer produces,
+and has the running instance check the whole configuration in a scratch
+directory before any live file is replaced: Home Assistant does not
+start on a configuration it cannot load.
+
 Home Assistant never rewrites `configuration.yaml`, which is what makes
 owning it from git possible. `deploy.sh` installs it and backs up
 whatever was there first, so a hand-edit made on the box is preserved
@@ -266,8 +302,17 @@ integration at all:
 None of the integrations above can be written into this repository.
 All are `config_flow: true` with no YAML path, so they live in the
 half of `.storage` Home Assistant owns, and re-running `deploy.sh`
-will not recreate them. The template binary sensor is the one piece
-version control can hold.
+will not recreate them. The template binary sensor was the one piece
+version control could hold.
+
+The Emporia plugs are now the second, by a different door. They do not
+come over HomeKit and they do not come from the Emporia cloud, which
+would be a third login to an account that locks on a bad one. They come
+from `emvue-exporter`, which already holds that login and already
+publishes every plug's power and state on loopback for Prometheus.
+[`packages/house.yaml`](./packages/house.yaml) reads the same page. So
+each plug is a pair of read-only entities in the right room, not a
+device, and switching one still goes through HomeKit.
 
 Until presence lands there is genuinely nothing controllable to
 expose, and the MCP chain below will report a connection with no

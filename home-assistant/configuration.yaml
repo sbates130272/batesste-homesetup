@@ -11,6 +11,14 @@
 # in the first place, and it is also why .storage is deliberately not
 # version-controlled: it holds the tokens.
 
+# Everything under packages/ is merged into this file. The one package
+# so far is generated: house.yaml, from ../house/inventory.yaml, gives
+# each Emporia plug a power sensor and an on/off sensor read from
+# emvue-exporter. deploy.sh installs the directory and refuses to
+# deploy a package that house/render.py would now write differently.
+homeassistant:
+  packages: !include_dir_named packages
+
 # The standard bundle: discovery (zeroconf, SSDP, DHCP), the
 # conversation and assist_pipeline components, the frontend, the
 # recorder, and the rest of what a normal install assumes is present.
