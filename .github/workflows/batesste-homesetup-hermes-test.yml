@@ -1,0 +1,43 @@
+name: batesste-homesetup
+on:
+  pull_request:
+    paths:
+      - 'hermes/**'
+      - '!hermes/README.md'
+
+jobs:
+  hermes-test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+        working-directory: ./hermes
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+
+      - name: Install PyYAML
+        run: |
+          pip install pyyaml --quiet
+
+      - name: Lint the shell scripts
+        run: |
+          shellcheck -S warning ./*.sh scripts/*.sh tests/*.sh
+
+      - name: Validate the overlays parse
+        run: |
+          python3 -c "
+          import pathlib, yaml
+          for path in sorted(pathlib.Path('.').glob('*.yaml')):
+              yaml.safe_load(path.read_text())
+              print('ok', path)
+          "
+
+      # The overlays, the merge and the credential sync are only ever
+      # exercised for real on snoc-beelink, against a config Hermes
+      # rewrites and a file full of keys. This runs the same scripts
+      # against fixtures: a config in the state a bad rewrite leaves
+      # it, and two files of fake credentials.
+      - name: Run the deploy scripts against fixtures
+        run: |
+          ./tests/run.sh

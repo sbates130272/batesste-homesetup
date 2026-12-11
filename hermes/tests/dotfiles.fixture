@@ -1,0 +1,4 @@
+LEMONADE_API_KEY="fixture-lemonade-value"
+GH_TOKEN_SBATES130272=fixture-github-value
+HOMEASSISTANT_TOKEN=fixture-ha-value
+ANTHROPIC_API_KEY=fixture-unrelated-value
