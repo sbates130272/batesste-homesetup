@@ -44,6 +44,7 @@ CDNA
 changelog
 CIBC
 CIBC's
+ciphertext
 CLI
 codebase
 conf
@@ -95,6 +96,7 @@ ethernet
 Eufy
 EufyHome
 EV
+EXIF
 exporter
 exporters
 FHSA
@@ -133,6 +135,7 @@ homebridge
 Homebridge
 Homebridge's
 homekit
+HomeClaw
 HomeKit
 homelab
 Homelan

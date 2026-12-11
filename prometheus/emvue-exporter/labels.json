@@ -7,7 +7,7 @@
     },
     "snoc_pinewood_plug_b": {
         "name": "amd-laptop",
-        "location": "Stephen's Bedroom",
+        "location": "Master Bedroom",
         "computer": "amd-laptop",
         "status": "active"
     },

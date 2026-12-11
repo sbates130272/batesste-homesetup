@@ -6,13 +6,17 @@
 # Name the Emporia plugs in Homebridge from the same labels.json that
 # names them in Prometheus, with the room in front.
 #
+# labels.json is generated: ../house/inventory.yaml is where a plug or
+# a room is named, and ../house/render.py writes this file's input from
+# it. Rename a plug there, not here and not in labels.json.
+#
 # HomeKit has no way for a bridge to say which room an accessory is in;
 # that is set by hand in the Home app. What a name can do is start with
 # the room: Home hides a leading room name on the tile once the
 # accessory is in that room, so "Entryway Closet snoc-beelink" reads as
 # "snoc-beelink" there and as the full name everywhere else. That only
-# works if `location` in labels.json is spelled exactly as the room is
-# in Home.
+# works if the room's `name` in the inventory, which becomes `location`
+# in labels.json, is spelled exactly as the room is in Home.
 #
 # labels.json is keyed by Emporia device name and the plugin's
 # `devices` overrides by deviceGid, so the two are joined through the
