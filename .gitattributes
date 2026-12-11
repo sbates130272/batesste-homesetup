@@ -17,3 +17,31 @@
 # detects that case explicitly rather than misreading ciphertext as a
 # missing setting.
 grafana/grafana-server.defaults filter=git-crypt diff=git-crypt
+
+# The private half of the house inventory, and photographs of the
+# rooms. This repository is public; house/private.yaml is who lives
+# here, which phones they carry and where the house is, and a picture
+# of a room is a picture of what is in it.
+#
+# These rules are here before either path holds anything real, on
+# purpose: git-crypt encrypts on `git add`, so a file added before its
+# rule exists is committed in the clear and stays in history.
+# `git check-attr filter -- <path>` is the check; house/README.md has
+# the rest.
+#
+# What git-crypt does not hide is the file names, their sizes and how
+# often they change. Photos are named by room id for that reason.
+house/private.yaml filter=git-crypt diff=git-crypt
+house/photos/** filter=git-crypt diff=git-crypt
+house/photos/README.md !filter !diff
+
+# The inventory itself, and what is generated from it for people to
+# read. Room names carry family first names, and a room list with what
+# is plugged in where is a description of the inside of the house.
+# What stays in the clear is the code, a neutral fixture for the tests,
+# and the two generated files other jobs have to read without a key:
+# prometheus/emvue-exporter/labels.json and
+# home-assistant/packages/house.yaml, which name plugs but no person's
+# room that was not already public there.
+house/inventory.yaml filter=git-crypt diff=git-crypt
+house/generated/** filter=git-crypt diff=git-crypt

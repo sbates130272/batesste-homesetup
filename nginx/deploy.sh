@@ -16,7 +16,7 @@ DROPIN_DIR="/etc/systemd/system/nginx.service.d"
 # "sites-enabled/*.site", so the .site suffix is load-bearing: a link
 # without it is silently never loaded. Any link in sites-enabled that
 # is not derived from this list is removed -- deployment is a mirror.
-ENABLED_SITES=(funnel-gateway prometheus hermes-dashboard)
+ENABLED_SITES=(funnel-gateway prometheus)
 
 usage() {
     cat <<EOF

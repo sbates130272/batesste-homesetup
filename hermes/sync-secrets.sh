@@ -12,6 +12,11 @@
 #   LEMONADE_API_KEY          -> inference, plus the two STT vars
 #   GH_TOKEN_SBATES130272     -> GITHUB_PERSONAL_ACCESS_TOKEN, for the
 #                                github MCP server
+#   HOMEASSISTANT_TOKEN       -> same name, when the dotfiles have it
+#   FIREFLY_API_TOKEN         -> same name, when the dotfiles have it
+#
+# It also pins API_SERVER_HOST to loopback and writes the tailnet proxy
+# exemption; neither is a secret, both live in the same file.
 #
 # Only the personal token is projected. GH_TOKEN_STEBATES_AMDENG is AMD's
 # and stays out of the agent's reach; sbates130272 is the account Hermes
@@ -30,6 +35,7 @@ set -euo pipefail
 SECRETS="${SECRETS_ENV:-$HOME/.secrets.env}"
 HERMES_ENV="${HERMES_ENV:-$HOME/.hermes/.env}"
 LEMONADE_URL="${LEMONADE_URL:-https://snoc-strix.fold-leaffish.ts.net:13305}"
+GITHUB_API="${GITHUB_API:-https://api.github.com}"
 
 DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
@@ -94,54 +100,104 @@ GH_TOKEN=$(read_var GH_TOKEN_SBATES130272)
 echo "dotfiles GH_TOKEN_SBATES130272: ${#GH_TOKEN} chars, sha256:$(fingerprint "$GH_TOKEN")"
 
 if code=$(curl -sS -m 15 --noproxy '*' -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user 2>/dev/null); then
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API/user" 2>/dev/null); then
   case "$code" in
-    200) echo "github api.github.com/user: accepted (HTTP 200)" ;;
+    200) echo "github $GITHUB_API/user: accepted (HTTP 200)" ;;
     401|403) die "github rejected this token (HTTP $code) -- rotate the dotfiles copy first" ;;
     *) echo "warning: github returned HTTP $code -- syncing anyway" >&2 ;;
   esac
 else
-  echo "warning: could not reach api.github.com -- syncing without verification" >&2
+  echo "warning: could not reach $GITHUB_API -- syncing without verification" >&2
 fi
 
-if [ "$DRY_RUN" = 1 ]; then
-  echo "--dry-run: $HERMES_ENV not modified"
-  exit 0
-fi
+# Everything below edits a private copy and compares it with the live
+# file at the end. Until December 2026 this wrote a backup on every run,
+# changed or not, and a dozen had piled up beside the live file, each
+# holding a full set of keys.
+WORK=$(mktemp); chmod 600 "$WORK"
+trap 'rm -f "$WORK" "$WORK.new"' EXIT
+cat "$HERMES_ENV" > "$WORK"
 
-# Speech-to-text is routed to Lemonade's Whisper (see models.yaml), and
-# Hermes reads those two from the environment rather than from config.
 set_var() {
-  local name="$1" value="$2" tmp
-  tmp=$(mktemp); chmod 600 "$tmp"
-  if grep -q "^${name}=" "$HERMES_ENV"; then
+  local name="$1" value="$2"
+  if grep -q "^${name}=" "$WORK"; then
     # Written via awk, not sed, so characters special to sed's
     # replacement text cannot corrupt a key.
     awk -v n="$name" -v v="$value" \
-      'index($0, n "=") == 1 { print n "=" v; next } { print }' "$HERMES_ENV" > "$tmp"
+      'index($0, n "=") == 1 { print n "=" v; next } { print }' "$WORK" > "$WORK.new"
+    cat "$WORK.new" > "$WORK"
   else
-    cat "$HERMES_ENV" > "$tmp"
-    printf '%s=%s\n' "$name" "$value" >> "$tmp"
+    printf '%s=%s\n' "$name" "$value" >> "$WORK"
   fi
-  cat "$tmp" > "$HERMES_ENV"
-  rm -f "$tmp"
 }
 
-# The corporate ZScaler proxy is exported into interactive shells and
-# happily intercepts tailnet traffic, answering with a tinyproxy "500
-# Unable to connect". The systemd units start clean, but `hermes` run
-# from a terminal inherits it, so pin the exemption where both can see it.
+# Credentials Hermes needs that this script cannot verify and that may
+# not be in the dotfiles yet. Projected under the same name when they
+# are; left exactly as they are when they are not, with a line saying so,
+# because a hand-placed copy is the one that rots.
+project_optional() {
+  local name="$1" line value
+  line=$(grep -m1 "^${name}=" "$SECRETS" || true)
+  if [ -z "$line" ]; then
+    echo "note: $name is not in $SECRETS -- the copy Hermes reads is hand-placed"
+    return 0
+  fi
+  value=$(printf '%s' "${line#*=}" | tr -d '"'"'"'\r\n')
+  set_var "$name" "$value"
+  echo "dotfiles $name: ${#value} chars, sha256:$(fingerprint "$value")"
+}
+
+# A proxy exemption for the tailnet. snoc-beelink has no proxy, so this
+# is inert here; it stays because it costs nothing and a machine that
+# does have one answers tailnet requests with a tinyproxy 500.
 NOPROXY='snoc-strix.fold-leaffish.ts.net,.ts.net,localhost,127.0.0.1'
 
-cp -p "$HERMES_ENV" "$HERMES_ENV.bak-$(date +%Y%m%d-%H%M%S)"
+# Speech-to-text is routed to Lemonade's Whisper (see voice.yaml), and
+# Hermes reads those two from the environment rather than from config.
 set_var LEMONADE_API_KEY "$KEY"
 set_var VOICE_TOOLS_OPENAI_KEY "$KEY"
 set_var STT_OPENAI_BASE_URL "$LEMONADE_URL/api/v1"
 set_var NO_PROXY "$NOPROXY"
 set_var no_proxy "$NOPROXY"
 set_var GITHUB_PERSONAL_ACCESS_TOKEN "$GH_TOKEN"
+
+# Not a secret, but it lives in the same file and nothing else writes it.
+# The API server on 8642 used to listen on every interface, with only a
+# bearer key in front of an agent that has a local shell. Everything
+# known to call it is on this host. To serve the LAN again, change it
+# here: a value edited in place is put back by the next deploy.
+set_var API_SERVER_HOST 127.0.0.1
+
+project_optional HOMEASSISTANT_TOKEN
+project_optional FIREFLY_API_TOKEN
+
+# Names only: which variables differ from the live file.
+changed=$(awk -F= '
+  NR == FNR { if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/) live[$1] = $0; next }
+  $0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/ && live[$1] != $0 { printf "%s ", $1 }
+' "$HERMES_ENV" "$WORK")
+
+if [ -z "$changed" ]; then
+  echo "$HERMES_ENV already matches -- nothing to do"
+  exit 0
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "--dry-run: would update: $changed"
+  echo "--dry-run: $HERMES_ENV not modified"
+  exit 0
+fi
+
+# Beside Hermes' own config backups, and only five: each one holds live
+# keys, so fewer copies is the point.
+BACKUP_DIR="$(dirname "$HERMES_ENV")/backups/config"
+mkdir -p "$BACKUP_DIR"
+cp -p "$HERMES_ENV" "$BACKUP_DIR/env.deploy.$(date +%Y%m%d-%H%M%S)"
+find "$BACKUP_DIR" -maxdepth 1 -name 'env.deploy.*' -printf '%f\n' | sort | head -n -5 \
+  | while IFS= read -r old; do rm -f "$BACKUP_DIR/$old"; done
+
+cat "$WORK" > "$HERMES_ENV"
 chmod 600 "$HERMES_ENV"
 
-echo "synced LEMONADE_API_KEY, VOICE_TOOLS_OPENAI_KEY, STT_OPENAI_BASE_URL, NO_PROXY," \
-     "GITHUB_PERSONAL_ACCESS_TOKEN -> $HERMES_ENV"
+echo "updated in $HERMES_ENV: $changed"
 echo "restart to pick it up: systemctl --user restart hermes-gateway"

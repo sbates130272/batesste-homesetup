@@ -23,6 +23,8 @@ matrix:
           ignores:
             - code
             - pre
+    # house/generated/ is git-crypt. On a runner its Markdown is
+    # ciphertext, and spellchecking ciphertext fails on every "word".
     sources:
-      - "**/*.md"
+      - "**/*.md|!house/generated/**"
     default_encoding: utf-8

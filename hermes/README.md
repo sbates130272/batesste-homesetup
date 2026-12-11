@@ -2,7 +2,10 @@
 
 The [Hermes Agent](https://github.com/NousResearch/hermes-agent) running on
 `snoc-beelink`, wired to the Lemonade server on `snoc-strix` for all
-inference. Nothing in this agent's hot path leaves the tailnet.
+text inference, speech-to-text, text-to-speech and image generation.
+Nothing on that path leaves the tailnet. The two real-time voice plugins
+are the exception, and it is a large one: both send live audio to a
+cloud model. See [Real-time voice](#real-time-voice).
 
 Hermes owns its own installation — the installer creates `~/.hermes`,
 `hermes update` rewrites `config.yaml`, and it generates its own systemd
@@ -18,7 +21,9 @@ of decisions that would otherwise be lost on the next update:
 | [`apply-model-config.py`](./apply-model-config.py) | Merges those into `~/.hermes/config.yaml` and any profiles |
 | [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env` |
 | [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
-| [`systemd/user/`](./systemd/user/) | The old dashboard unit's loopback bind, dormant unless the migration is restored |
+| [`gateway.yaml`](./gateway.yaml) | The Webapp listener, the WhatsApp bridge port, and the plugins that must stay enabled |
+| [`env.manifest`](./env.manifest), [`check-env.sh`](./check-env.sh) | Which variables `~/.hermes/.env` must hold, checked by name |
+| [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
@@ -36,6 +41,47 @@ rewrite on the way to schema v56 dropped `mcp_servers`,
 `~/.hermes/config.yaml` without a word, and nothing noticed for two days
 because nothing was run. Everything it dropped was still in this folder.
 
+## Installing from nothing
+
+`deploy.sh` assumes an installed Hermes and stops if `~/.hermes` is
+missing. What has to exist before it runs, in order:
+
+1. **Hermes itself**, from the upstream installer. It creates
+   `~/.hermes`, the launcher in `~/.local/bin`, and the
+   `hermes-gateway` user unit. `loginctl enable-linger batesste` once,
+   so the unit starts at boot.
+2. **Node 22 from NodeSource**, for the WhatsApp bridge. See
+   [the trap](#it-needs-node-and-the-install-has-a-trap).
+3. **WhatsApp pairing** (`hermes whatsapp`), then the home channel
+   ([it is not derived](#the-home-channel-is-not-derived)).
+4. **The `firefly` MCP server**: its script and a venv built from its
+   `requirements.txt`, under `~/.hermes/workspace/mcp/`.
+5. **The three plugins** [`gateway.yaml`](./gateway.yaml) enables.
+   Enabling is not installing; `hermes plugins install <owner/repo>`
+   is. The revisions in use on 2026-12-10:
+
+   | Plugin | Source | Revision |
+   | --- | --- | --- |
+   | `hermes-talk` | `TheSmokeDev/hermes-talk` | `7dca8ba` |
+   | `hermes-whatsapp-voice` | `ashwanthbalakrishnan5/hermes-whatsapp-voice` | `562572e` |
+   | `hermes-mobile-app-connector` | `NousResearch/hermes-official-plugins` | `4dd02de` |
+
+6. **The dashboard login**: `dashboard.basic_auth` in `config.yaml`.
+   See [Resetting the dashboard password](#resetting-the-dashboard-password).
+7. **The hand-placed credentials** [`env.manifest`](./env.manifest)
+   lists, in `~/.hermes/.env`.
+8. `./deploy.sh`, which does the rest and says what is still missing.
+
+**That list is not the whole agent, and this is the gap that matters.**
+The custom skills under `~/.hermes/skills/custom/`, `SOUL.md`, the
+scheduled jobs, the memory files, the `firefly` server's own source and
+the scripts the jobs call exist only on this box and in `hermes backup`
+archives. They are not here because this repository is public and they
+are not: finances, family, calendars. A rebuild is therefore "restore
+the latest backup, then `./deploy.sh`", and the weekly off-site backup
+is [currently disabled](#backups). Until one of those two changes,
+losing this disk loses them.
+
 ## MCP servers
 
 `mcp.yaml` is the source of truth for the entire `mcp_servers:` map, and
@@ -48,6 +94,7 @@ September 2026. Deleting a server here deletes it there.
 | --- | --- | --- |
 | `github` | GitHub's hosted endpoint over HTTPS | 8: search, file reads, issue and PR read/write |
 | `firefly` | local script, its own venv | 8: Firefly reads, Google Drive, Apple Calendar |
+| `homeassistant` | Home Assistant on this host, loopback | whatever its Expose page allows; no include list |
 | `lemonade` | Lemonade on snoc-strix, over the tailnet | all of them, no include list |
 
 Credentials are `${VAR}` references resolved from `~/.hermes/.env` at load
@@ -76,15 +123,14 @@ Node's arrival makes that failure mode *harder* to spot, not easier: an
 `npx` server will now get far enough to look alive. Nothing here has been
 reintroduced on that basis.
 
-Note that testing from an interactive shell fails on TLS
-(`CERTIFICATE_VERIFY_FAILED`) for any non-tailnet endpoint, because
-ZScaler is exported there and intercepts. The systemd units start clean,
-so this is a terminal-only artifact — clear the proxy variables to
-reproduce what the gateway actually does:
+`service_health.sh` runs `hermes mcp test` against every server in the
+live config, so a server that stops connecting fails the daily check
+instead of sitting broken behind `✓ enabled`.
 
-```bash
-HTTPS_PROXY= HTTP_PROXY= https_proxy= http_proxy= hermes mcp test github
-```
+This section used to warn that `hermes mcp test` fails on TLS from an
+interactive shell because a corporate proxy intercepts there. That is
+not true of this box: on 2026-12-10 all four servers tested clean from a
+terminal with nothing cleared.
 
 ## Approvals
 
@@ -119,24 +165,28 @@ status` sweep and needs `--user` on every command.
 
 | What | Listens on | Reached via |
 | --- | --- | --- |
-| `hermes-gateway.service`, API server | `0.0.0.0:8642` | LAN, bearer key |
-| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `tailscale serve :9119` → nginx `:9120`, then `dashboard.basic_auth` |
+| `hermes-gateway.service`, API server | `127.0.0.1:8642` | this host only, bearer key |
+| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `tailscale serve :9119`, then `dashboard.basic_auth` |
 | Bot Screen (Xvnc + Xfce, child of the gateway) | a Unix socket under `~/.hermes/bot-desktop/` | the dashboard and Hermex only |
 | WhatsApp bridge (child of the gateway) | `127.0.0.1:3020` | the gateway only |
 
 The gateway does the messaging-platform work (WhatsApp is the only
 platform configured), hosts Hermes's own OpenAI-compatible API server on
 8642, enabled by `API_SERVER_*` in `~/.hermes/.env`, and since 2026-12-06
-serves the dashboard as well.
+serves the dashboard as well. The API server listened on `0.0.0.0` until
+2026-12-10; `sync-secrets.sh` now pins `API_SERVER_HOST=127.0.0.1`, and
+that file is where to change it back if something on the LAN turns out
+to have been calling it.
 
 That last part was `hermes gateway migrate --backends`. Before it there
 was a separate `hermes-dashboard.service` on 9119; the migration moved the
 port into the gateway (`webapp.enabled`, `webapp.host`, `webapp.port` in
 `config.yaml`), then stopped and disabled the old unit behind a
-`hermes-migrated.conf` drop-in. The unit file is still there. Started by
-hand it exits 78 and stays down, which is correct, and which is why
-nothing in this repo restarts or health-checks it any more.
-`hermes gateway migrate --backends --restore` undoes the move.
+`hermes-migrated.conf` drop-in. Those three keys are in
+[`gateway.yaml`](./gateway.yaml) now. The old unit file and its drop-ins
+were deleted on 2026-12-10, so `hermes gateway migrate --backends
+--restore` no longer has a unit to go back to; going back means letting
+Hermes regenerate one.
 
 What the gateway serves on 9119 is Hermes' "Webapp" (chat, Git review, a
 file tree, the Bot Screen), not the older admin-console pages; upstream is
@@ -153,11 +203,10 @@ above:
 - **`batesste-cua-driver`**, the containerised desktop. See
   [Computer use](#computer-use).
 
-Neither is deployed by `deploy.sh` any more. What they left on the box is
-not removed by it either: the disabled `hermes-webui.service` unit file,
-the `tailscale serve :8787` entry, `~/.local/bin/cua-driver-docker`, the
-container image, and the `HERMES_WEBUI_*` lines in the dotfiles'
-`~/.config/environment.d/50-hermes.conf`.
+Neither is deployed by `deploy.sh` any more, and what they left on the
+box was removed by hand by 2026-12-10: the unit file, the `tailscale
+serve :8787` entry, the `cua-driver-docker` shim and the container
+image.
 
 **Telegram was disabled on 2026-09-21** and is no longer in use. There is
 no `TELEGRAM_ENABLED` flag — the platform activates purely on a valid
@@ -212,6 +261,14 @@ client. From 2.0 it talks to the Hermes dashboard directly and treats
 hermes-webui as a legacy server type. It does not use the gateway API on
 8642 and `API_SERVER_KEY` plays no part.
 
+**Hermes 1.0 needs Hermex 2.5 or later.** Hermes went to 1.0.0 here on
+the morning of 2026-12-10 and Hermex 2.5, "Ready for Hermes 1.0",
+shipped an hour afterwards; in between, an older Hermex signed in, was
+handed a WebSocket, and then failed to open any conversation. Nothing on
+the host was wrong. When Hermex says to set `dashboard.public_url` on
+the host, that is its text for any HTTP 400, not a finding about this
+config.
+
 Everything the server side needs is already in `~/.hermes/config.yaml`:
 
 | Key | What it is |
@@ -223,7 +280,8 @@ Everything the server side needs is already in `~/.hermes/config.yaml`:
 
 Setting `public_url` is what turns the login on for a loopback bind, and
 it is also what lets the dashboard accept the tailnet hostname
-(Appendix A).
+(Appendix A). The gateway's listener reads `webapp.public_url`, not this
+key; [`gateway.yaml`](./gateway.yaml) keeps the two identical.
 
 In the app, add a server with the `public_url` value exactly: `https`, the
 `:9119`, no path. Not the bare hostname — 443 on this host is the Funnel
@@ -238,7 +296,8 @@ was wrong. Ten attempts a minute per client, then `429`.
 
 First connected 2026-11-19, after a password reset: the log shows
 `login_success` followed by `ws_ticket_minted`, so sign-in and the
-WebSocket ticket both work through the nginx shim.
+WebSocket ticket both worked through the nginx shim that was in the path
+then. The shim is gone and both still work.
 
 ### Resetting the dashboard password
 
@@ -387,6 +446,44 @@ the CPU there, so it costs the GPU nothing. `provider: edge` in
 the chat is switched with `/voice`, whose modes are `off`, `voice_only` and
 `all`. `voice.auto_tts` is the fleet-wide default behind them and is left
 `false`.
+
+### Real-time voice
+
+Everything above is turn-based: a voice note in, a transcript to the
+model, optionally a synthesised reply out. Two community plugins add
+live speech that can be interrupted, and neither uses `snoc-strix`.
+
+| Plugin | Speech model | State on 2026-12-10 |
+| --- | --- | --- |
+| `hermes-talk` 0.25.0 | OpenAI's real-time API (`gpt-realtime-2.1`) | Installed that day. `hermes talk doctor`: 6 pass, 5 warn, 0 fail. No live call was made. |
+| `hermes-whatsapp-voice` 0.2.2 | Gemini Live | Not working. The sidecar binary is installed and has never been started or paired. |
+
+What the `hermes-talk` warnings mean here:
+
+- **It bills a metered key.** With `OPENAI_API_KEY` set, that key wins
+  over the OpenAI account sign-in. `TALK_PREFER_CODEX_OAUTH=true` reverses
+  that and refuses the fallback.
+- **It is not Hermes' own voice.** Hermes 1.0.0 has no hook for a
+  real-time voice provider, so Talk runs as its own dashboard tab and
+  as `hermes talk`, beside the voice path above and not in place of it.
+- **No audio device on this box.** Irrelevant on a headless host: the
+  microphone is the browser's.
+
+`hermes talk check` proves the whole path with one billed call. It also
+sends the persona, user and memory sections to OpenAI, which is what a
+real call does.
+
+To finish `hermes-whatsapp-voice`: a Gemini key the API accepts (the one
+present was refused with HTTP 400), `hermes whatsapp-voice pair`, then a
+user unit from `hermes whatsapp-voice service`. Pairing adds a second
+linked device to the same WhatsApp account the bridge already uses. It
+reaches Hermes through the API server on `127.0.0.1:8642`.
+
+**Both leave the tailnet**, which nothing else in this deployment does.
+`hermes-talk` has a `TALK_PROVIDER=local` lane for a self-hosted
+speech-to-speech server, and a cascade mode that can use any
+OpenAI-compatible `/audio/speech`, which is what kokoro on strix is.
+Neither has been tried here.
 
 ## Model routing
 
@@ -569,9 +666,23 @@ snoc-strix (lemond)  →  ~/.secrets.env (git-crypt, stow)  →  ~/.hermes/.env
 `sync-secrets.sh` copies **only** that variable (plus the two STT
 variables derived from it and a `NO_PROXY` exemption) and
 `GH_TOKEN_SBATES130272`, which lands as `GITHUB_PERSONAL_ACCESS_TOKEN`
-for the `github` MCP server. The units deliberately do **not** get
-`EnvironmentFile=-%h/.secrets.env`: that file holds seventeen
-credentials, and Hermes has a local shell tool.
+for the `github` MCP server. `HOMEASSISTANT_TOKEN` and
+`FIREFLY_API_TOKEN` are copied under their own names when the dotfiles
+have them, and reported as hand-placed when they do not. The units
+deliberately do **not** get `EnvironmentFile=-%h/.secrets.env`: that
+file holds seventeen credentials, and Hermes has a local shell tool.
+
+It writes only when something differs, says which variables by name,
+and keeps its last five backups in `~/.hermes/backups/config/`. It used
+to write a backup beside the live file on every run; thirty-one of
+those and of `apply-model-config.py`'s, each a full set of keys or a
+full config, were deleted on 2026-12-10.
+
+Everything else in `~/.hermes/.env` was put there by hand.
+[`env.manifest`](./env.manifest) is the list of what should be there
+and why, and [`check-env.sh`](./check-env.sh) reports which names are
+present without reading a value. `deploy.sh` runs it and fails on a
+missing required one.
 
 **Hermes will make a fourth copy if asked.** Configuring a custom
 endpoint through `hermes model` or the dashboard stores the key under a
@@ -599,14 +710,13 @@ sync, because it looks like it worked.
 > was never noticed at all, because nothing on that path had a health
 > check — it was a hand-placed copy that had been revoked.
 
-### The corporate proxy
+### The proxy exemption
 
-`ZScaler` is exported into interactive shells and intercepts tailnet
-traffic, answering with `500 Unable to connect` from `tinyproxy`. The
-systemd units start clean, but anything run from a terminal needs an
-exemption; the sync script writes one into `~/.hermes/.env`, which
-`hermes` reads. Ad-hoc commands need `curl --noproxy '*'` or
-`NO_PROXY='*'`.
+`sync-secrets.sh` writes a `NO_PROXY` exemption for the tailnet into
+`~/.hermes/.env`. This section used to say a corporate proxy is exported
+into interactive shells on this box and intercepts tailnet traffic.
+There is no such proxy on `snoc-beelink`; the exemption is inert here
+and is kept because it costs nothing.
 
 ## Health checks
 
@@ -618,9 +728,19 @@ the list of models it expects out of `~/.hermes/config.yaml` rather than
 carrying its own copy, so it cannot drift from the routing table.
 
 [`scripts/service_health.sh`](./scripts/service_health.sh) wraps that
-with the containers, the system units, the gateway unit and the
-dashboard port. It treats a high restart count as a failure, because
-a restart-looping unit reports `active` on every sample (Appendix B).
+with the containers, the system units, the gateway unit, the dashboard
+port and a connection test of every MCP server. It treats a high restart
+count as a failure, because a restart-looping unit reports `active` on
+every sample (Appendix B).
+
+[`scripts/fallback_check.sh`](./scripts/fallback_check.sh) asserts the
+fallback chain is present **and** every entry resolves. `hermes fallback
+check` alone exits 0 on an empty chain — there is no entry to be "not
+ready" — so the v56 rewrite's silent drop of `fallback_providers` would
+have passed it. The non-empty assert is what catches that case; the
+`hermes fallback check` call catches a stale key or a model the endpoint
+does not serve. Static mode only, so it costs no GTT. `service_health.sh`
+and `deploy.sh` both call it.
 
 ```bash
 ./scripts/service_health.sh        # prints HEARTBEAT_OK on success
@@ -630,7 +750,7 @@ hermes doctor                      # Hermes's own diagnostics
 hermes -z 'Reply with exactly: ROUTING OK'   # end-to-end, one turn
 ```
 
-`deploy.sh` installs both scripts into `~/.hermes/workspace/scripts/`,
+`deploy.sh` installs the scripts into `~/.hermes/workspace/scripts/`,
 where the agent and its cron jobs call them by absolute path.
 
 ## Computer use
@@ -668,12 +788,13 @@ deliberate change.
 
 ## Scheduled jobs
 
-Three jobs run out of Hermes's own scheduler (`hermes cron list`), not
-crontab: a daily Homelan check, a weekly memory-hygiene pass, and a
-monthly Firefly III report. This README claimed ten until 2026-09-21;
-the other seven are gone.
+Four jobs run out of Hermes's own scheduler (`hermes cron list`), not
+crontab: a daily Homelan check, a weekly memory-hygiene pass, a weekly
+GitHub Actions report, and a monthly Firefly III report. The Firefly
+one is **paused** and did not run on 2026-12-02. This README claimed ten
+until 2026-09-21, and three until 2026-12-10.
 
-All three are `deliver: origin` with **no origin recorded**, so they fall
+The first three are `deliver: origin` with **no origin recorded**, so they fall
 through to the platform home channel. That used to be a Telegram group.
 Disabling Telegram did not break them — none was bound to a Telegram
 chat, and `last_delivery_error` was null on all three — but it does mean
@@ -703,7 +824,7 @@ hermes backup --output /var/tmp/hermes-pre-upgrade-$(date +%F).zip
 
 ## Updating
 
-Last done 2026-11-19, v0.21.4 → v0.23.2, config format v45 → v54. In order:
+Last done 2026-12-10, to v1.0.0 and config format v57. In order:
 
 ```bash
 hermes backup --output /var/tmp/hermes-pre-upgrade-$(date +%F).zip
@@ -712,7 +833,7 @@ hermes update --yes
 ./deploy.sh --dry-run     # what the update undid, if anything
 ```
 
-Three things the last one taught:
+Three things the 2026-11-19 one (v0.21.4 → v0.23.2) taught:
 
 - **`deploy.sh --dry-run` is the audit, not a formality.** That update
   left the model routing, the units and the credentials alone. The only
@@ -728,9 +849,14 @@ Three things the last one taught:
   `active` well before 8642 and the WhatsApp bridge on 3020 come back, so
   a port check straight after the restart reads as a failure.
 
-The December 2026 round (to 0.23.6, config v56, and `hermes gateway
-migrate --backends`) was done without the dry run, and is the reason for
-the warning at the top of this file.
+The first December 2026 round (to 0.23.6, config v56, and `hermes
+gateway migrate --backends`) was done without the dry run, and is the
+reason for the warning at the top of this file.
+
+The second (2026-12-10, to 1.0.0 and v57) dropped nothing this folder
+owns: the dry run afterwards offered no change. What it broke was on the
+other end of the wire. See [Connecting Hermex](#connecting-hermex), and
+update the phone before the host next time.
 
 ## Known gaps
 
@@ -739,10 +865,18 @@ the warning at the top of this file.
   [Signing](#signing-and-where-it-does-not-happen). Untested alternative
   to avoiding the button: `commit.gpgsign` and `user.signingkey` in each
   repository's own `.git/config`, which that route does still read.
-- **`hermes-gateway` binds `0.0.0.0:8642`.** The API server is
-  key-authenticated, but it is the same exposure shape as Appendix A and
-  it is not behind `tailscale serve`. Fix is `API_SERVER_HOST=127.0.0.1`
-  plus a serve entry — deferred because the LAN consumers are unknown.
+- **Most of this agent is not in this repository.** See
+  [Installing from nothing](#installing-from-nothing).
+- **`loom-serve` still goes unavailable daily.** Raising GTT on
+  2026-12-07 was supposed to end it; `errors.log` has `model is
+  unavailable` on every day since, 129 on 12-08, 144 on 12-09 and 73
+  before 08:00 on 12-10. The fallback chain is catching some of them.
+  Not diagnosed.
+- **Real-time voice is cloud-only and half set up.** See
+  [Real-time voice](#real-time-voice).
+- **The API server moved to loopback without knowing who used it.** If
+  something on the LAN called `:8642`, it stopped on the first deploy
+  after 2026-12-10. `sync-secrets.sh` is where to put it back.
 - **The GitHub PAT is a classic token, not a fine-grained one.**
   `GH_TOKEN_SBATES130272` carries `admin:org`, `delete_repo`, `workflow`
   and more, and Hermes now holds it. `mcp.yaml` limits the *tools* to
@@ -750,11 +884,6 @@ the warning at the top of this file.
   way — and Hermes has a local shell tool. A fine-grained PAT scoped to
   the reads and issue writes actually listed would be the tighter answer;
   it expires 2027-09-02, which is the natural moment to swap it.
-- **No health check covers the MCP servers.** `service_health.sh` checks
-  units, containers and Lemonade, so all three MCP servers could sit
-  broken for months without anything saying so — and all three did.
-  `hermes mcp list` is no help: it reports the config, not a connection.
-  A `hermes mcp test` sweep belongs in the six-hourly check.
 - **`loom-serve` crashes at its own budget rather than refusing.** With
   73 GiB committed against the original 77.3 GiB `--memory_bytes`
   budget, two ~340k-token prompts sent together took it down in eight
@@ -787,10 +916,11 @@ the warning at the top of this file.
 
 ## Appendix A — the dashboard and port 9119
 
-This is history up to November 2026, when the dashboard was its own unit.
-Since 2026-12-06 the gateway holds 9119 and binds it from `webapp.host`,
-so the drop-in below is dormant. The nginx shim and the `tailscale serve`
-entry are unchanged and still in the path.
+This is history. The dashboard was its own unit until 2026-12-06, when
+the gateway took over 9119 and began binding it from `webapp.host`. The
+drop-in and the nginx shim described below did their jobs until then and
+were both removed on 2026-12-10; `tailscale serve :9119` points straight
+at the gateway.
 
 The stock unit passes `--host 0.0.0.0`, which claimed 9119 on the LAN
 address and the tailnet address as well as loopback. tailscaled needs
@@ -811,10 +941,10 @@ is now — `dashboard.basic_auth`, see
 non-loopback bind without one; the `--insecure` still on the unit's
 command line is accepted and ignored.)
 
-[`systemd/user/hermes-dashboard.service.d/override.conf`](./systemd/user/hermes-dashboard.service.d/override.conf)
-moves it to `--host 127.0.0.1`, which is also what upstream recommends.
-It is a drop-in rather than an edit so that a reinstall cannot silently
-undo it.
+A drop-in, `hermes-dashboard.service.d/override.conf`, moved it to
+`--host 127.0.0.1`, which is also what upstream recommends. It was a
+drop-in rather than an edit so that a reinstall could not silently undo
+it.
 
 Moving to loopback tripped a second guard. The dashboard enforces a
 DNS-rebinding defence (GHSA-ppp5-vxwm-4cf7, `_is_accepted_host`, now in
@@ -832,8 +962,8 @@ points at that:
 tailscale serve --bg --https 9119 http://127.0.0.1:9120
 ```
 
-See [nginx/sites-available/hermes-dashboard](../nginx/sites-available/hermes-dashboard).
-This does re-permit what the guard blocks. The trade is deliberate:
+The vhost was `nginx/sites-available/hermes-dashboard`, since deleted.
+This did re-permit what the guard blocks. The trade is deliberate:
 the guard exists to stop a malicious website rebinding DNS in a victim's
 browser, whereas everything reaching that listener has already passed
 Tailscale's TLS and tailnet ACLs. The dashboard's login sits behind it,
@@ -863,7 +993,13 @@ tells it. The vhost used to pass `$scheme`, which on a plain-HTTP
 listener is `http`, so sessions that were TLS end to end from the
 browser's side got the weak cookies. It now sends `https` outright.
 Removing the shim would hand that decision to whatever `tailscale serve`
-forwards, which nobody has captured.
+forwards, which nobody had captured.
+
+It was captured on 2026-12-10, with a header echo behind a throwaway
+serve entry: `Host` arrives verbatim and `X-Forwarded-Proto` is `https`.
+The dashboard trusts that header from loopback once its sign-in gate is
+on. So the shim's last job was already being done without it, and it was
+retired.
 
 Changing the header renames the cookies, so it signs every browser out
 once.

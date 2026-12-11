@@ -9,8 +9,8 @@
 # `hermes update` rewrites config.yaml and regenerates the systemd units.
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
-# the model routing, the dashboard bind address, the credential sync, and
-# the health scripts.
+# the model routing, the MCP servers, the gateway's listeners and plugins,
+# the credential sync, and the health scripts.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -19,15 +19,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 WORKSPACE_SCRIPTS="${WORKSPACE_SCRIPTS:-$HERMES_HOME/workspace/scripts}"
-# Only the gateway. `hermes gateway migrate --backends` (2026-12-06) moved
-# port 9119 into the gateway process and left hermes-dashboard.service
-# disabled behind a hermes-migrated.conf drop-in; started now it exits 78,
-# so restarting it from here turned every deploy into a reported failure.
-# Its loopback drop-in under systemd/user/ is still installed, and matters
-# again only after `hermes gateway migrate --backends --restore`.
-# hermes-webui was retired in the same week in favour of that dashboard.
+# Only the gateway. It has served the dashboard on 9119 itself since
+# `hermes gateway migrate --backends` (2026-12-06); the separate
+# hermes-dashboard unit and its drop-in were removed on 2026-12-10, and
+# hermes-webui was retired the same month.
 UNITS=(hermes-gateway)
 
 usage() {
@@ -36,13 +32,14 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
-computer-use and Bot Screen settings, the credential sync, and the
-health scripts.
+computer-use, approval, voice and gateway overlays, the credential sync,
+and the health scripts.
 
 Options:
   --dry-run     Show what would change without writing anything.
-  --skip-key    Do not touch ~/.hermes/.env. Use when the dotfiles
-                git-crypt is locked and the existing key still works.
+  --skip-key    Do not read or write ~/.hermes/.env: no credential sync
+                and no environment check. Use when the dotfiles git-crypt
+                is locked and the existing key still works.
   --no-restart  Leave the units running the old config.
   -h, --help    Show this help message.
 EOF
@@ -74,42 +71,10 @@ if [[ ! -d "${HERMES_HOME}" ]]; then
 fi
 
 echo "==> Hermes version"
-"${HERMES_HOME}/hermes-agent/venv/bin/python" -m hermes_cli.main --version 2>/dev/null \
-    | sed 's/^/    /' || echo "    (could not read version)"
-
-# What lives under systemd/user/ is drop-ins over units the Hermes
-# installer generates, which survive it regenerating them. A whole
-# *.service file would be installed and enabled too; there are none since
-# hermes-webui was retired.
-echo "==> Installing systemd units and drop-ins..."
-UNIT_CHANGED=false
-while IFS= read -r -d '' src; do
-    rel="${src#"${SCRIPT_DIR}"/systemd/user/}"
-    dst="${UNIT_DIR}/${rel}"
-    if cmp -s "$src" "$dst"; then
-        echo "    ${rel} (unchanged)"
-        continue
-    fi
-    echo "    ${rel}"
-    run mkdir -p "$(dirname "$dst")"
-    run cp "$src" "$dst"
-    UNIT_CHANGED=true
-done < <(find "${SCRIPT_DIR}/systemd/user" -type f \( -name '*.conf' -o -name '*.service' \) -print0)
-
-if $UNIT_CHANGED; then
-    run systemctl --user daemon-reload
-fi
-
-# A unit copied in is not a unit that starts at boot. Idempotent, and quiet
-# on the units that are already enabled.
-for unit in "${UNITS[@]}"; do
-    [[ -f "${SCRIPT_DIR}/systemd/user/${unit}.service" ]] || continue
-    if [[ "$(systemctl --user is-enabled "${unit}" 2>/dev/null)" == "enabled" ]]; then
-        echo "    ${unit} (already enabled)"
-    else
-        run systemctl --user enable "${unit}"
-    fi
-done
+# The launcher the unit starts, not the checkout's venv: that venv is a
+# stale interpreter Hermes no longer runs on.
+HERMES_BIN="${HERMES_HOME}/hermes-agent/.hermes/bin/hermes"
+"${HERMES_BIN}" --version 2>/dev/null | sed 's/^/    /' || echo "    (could not read version)"
 
 # ~/.hermes/.env is the third copy of the Lemonade key, after snoc-strix and
 # ~/.secrets.env, and the second copy of the GitHub PAT after the dotfiles.
@@ -124,9 +89,15 @@ else
     else
         "${SCRIPT_DIR}/sync-secrets.sh" | sed 's/^/    /'
     fi
+
+    # Names only. Not a reason to stop a dry run: the point of one is to
+    # see everything that is wrong, and this is one more line of it.
+    echo "==> Checking the environment Hermes reads..."
+    ENV_OK=true
+    "${SCRIPT_DIR}/check-env.sh" | sed 's/^/    /' || ENV_OK=false
 fi
 
-echo "==> Applying model routing from models.yaml..."
+echo "==> Applying the config overlays..."
 if $DRY_RUN; then
     "${SCRIPT_DIR}/apply-model-config.py" --dry-run | sed 's/^/    /'
 else
@@ -149,6 +120,21 @@ for f in "${SCRIPT_DIR}"/scripts/*.sh; do
     run install -m 0755 "$f" "${WORKSPACE_SCRIPTS}/${name}"
 done
 
+# The rooms and devices the agent is told about, generated from
+# ../house/inventory.yaml. Installed into the skill that already holds
+# the service map; the skill itself lives only on this box.
+HOUSE_MD="${SCRIPT_DIR}/../house/generated/house.md"
+SKILL_REFS="${HERMES_HOME}/skills/custom/homesetup-reference/references"
+if [[ -f "${HOUSE_MD}" && -d "${SKILL_REFS}" ]]; then
+    echo "==> Installing the house reference..."
+    if cmp -s "${HOUSE_MD}" "${SKILL_REFS}/house.md"; then
+        echo "    house.md (unchanged)"
+    else
+        echo "    house.md"
+        run install -m 0644 "${HOUSE_MD}" "${SKILL_REFS}/house.md"
+    fi
+fi
+
 if $DRY_RUN; then
     echo "==> Dry run complete. Nothing was written."
     exit 0
@@ -157,7 +143,16 @@ fi
 if $RESTART; then
     echo "==> Restarting units..."
     run systemctl --user restart "${UNITS[@]}"
-    sleep 5
+    # The unit is active well before it listens. Half a minute is normal;
+    # a fixed short sleep here used to read as a failure.
+    echo -n "    waiting for the dashboard on 127.0.0.1:9119"
+    for _ in $(seq 1 45); do
+        code=$(curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' \
+            http://127.0.0.1:9119/api/status 2>/dev/null) || true
+        [[ "${code}" == "200" ]] && break
+        echo -n "."; sleep 2
+    done
+    echo " HTTP ${code:-000}"
 fi
 
 echo "==> Verifying..."
@@ -168,9 +163,26 @@ for unit in "${UNITS[@]}"; do
     [[ "${state}" == "active" ]] || STATUS=1
 done
 
+code=$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' \
+    http://127.0.0.1:9119/api/status 2>/dev/null) || true
+echo "    dashboard on 127.0.0.1:9119: HTTP ${code:-000}"
+[[ "${code}" == "200" ]] || STATUS=1
+
+if ! ${ENV_OK:-true}; then
+    echo "    environment: required variables are missing (see above)"
+    STATUS=1
+fi
+
 # The health check is the real verification: a unit can be active while
 # every model call it makes comes back 401.
 if ! "${SCRIPT_DIR}/scripts/lemonade_health.sh" | sed 's/^/    /'; then
+    STATUS=1
+fi
+
+# The fallback chain is a decision this repo owns (models.yaml), and a
+# config rewrite can drop it -- `hermes fallback check` alone exits 0 on an
+# empty chain, so fallback_check.sh asserts it is present AND ready.
+if ! "${SCRIPT_DIR}/scripts/fallback_check.sh" | sed 's/^/    /'; then
     STATUS=1
 fi
 

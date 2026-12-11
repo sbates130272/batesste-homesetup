@@ -104,6 +104,51 @@ else
     echo "    disk: ${avail_gb}G free"
 fi
 
+# ── Generated files, and a check before anything is installed ────
+#
+# packages/house.yaml is generated from ../house/inventory.yaml. One
+# that render.py would now write differently is an inventory change
+# somebody forgot to render, and deploying it would put Home Assistant
+# and Prometheus on two different versions of the house.
+
+echo "==> Checking the generated package..."
+if "${SCRIPT_DIR}/../house/render.py" --check >/dev/null 2>&1; then
+    echo "    packages/house.yaml matches the inventory"
+else
+    echo "Error: generated files are out of date. Run ../house/render.py," >&2
+    echo "       look at the diff, and deploy again." >&2
+    exit 1
+fi
+
+# Home Assistant does not start on a configuration it cannot load, and
+# what it serves instead is a recovery page. So the new configuration
+# is checked by the running instance's own code, in a scratch directory
+# inside the container, before a byte of the live one is replaced.
+# check_config exits 0 whatever it finds; the verdict is in its output.
+if docker ps --format '{{.Names}}' | grep -qx "${CONTAINER}"; then
+    echo "==> Validating the new configuration..."
+    stage="$(mktemp -d)"
+    cp "${SCRIPT_DIR}/configuration.yaml" "${stage}/"
+    cp -r "${SCRIPT_DIR}/packages" "${stage}/"
+    for f in "${INCLUDE_FILES[@]}"; do touch "${stage}/${f}"; done
+    docker exec "${CONTAINER}" rm -rf /tmp/deploy-check
+    docker cp "${stage}" "${CONTAINER}:/tmp/deploy-check" >/dev/null
+    rm -rf "${stage}"
+    verdict="$(docker exec "${CONTAINER}" python3 -m homeassistant \
+        --script check_config -c /tmp/deploy-check 2>&1 || true)"
+    docker exec "${CONTAINER}" rm -rf /tmp/deploy-check
+    if grep -qE 'Incorrect config|Invalid config|Failed config|General Errors' <<<"${verdict}"; then
+        echo "Error: Home Assistant rejects the new configuration:" >&2
+        grep -E 'Invalid config|Failed config|General Errors' <<<"${verdict}" \
+            | cut -c1-200 | head -5 | sed 's/^/       /' >&2
+        echo "       Nothing was installed." >&2
+        exit 1
+    fi
+    echo "    accepted by Home Assistant's own check_config"
+else
+    echo "==> ${CONTAINER} is not running; the configuration is not pre-checked."
+fi
+
 # ── Config ───────────────────────────────────────────────────────
 
 echo "==> Deploying configuration..."
@@ -129,6 +174,29 @@ else
         "${SCRIPT_DIR}/configuration.yaml" "${CONFIG_DIR}/configuration.yaml"
     echo "    configuration.yaml"
 fi
+
+# A mirror: a package deleted from the repo is deleted from the box, or
+# its entities would outlive the inventory entry that made them.
+run sudo mkdir -p "${CONFIG_DIR}/packages"
+for src in "${SCRIPT_DIR}"/packages/*.yaml; do
+    [[ -f "${src}" ]] || continue
+    name="$(basename "${src}")"
+    if sudo cmp -s "${src}" "${CONFIG_DIR}/packages/${name}" 2>/dev/null; then
+        echo "    packages/${name} (unchanged)"
+    else
+        run sudo install -m 644 -o root -g root "${src}" "${CONFIG_DIR}/packages/${name}"
+        echo "    packages/${name}"
+        config_changed=true
+    fi
+done
+while IFS= read -r stale; do
+    [[ -n "${stale}" ]] || continue
+    if [[ ! -f "${SCRIPT_DIR}/packages/${stale}" ]]; then
+        run sudo rm -f "${CONFIG_DIR}/packages/${stale}"
+        echo "    packages/${stale} (removed; no longer in the repo)"
+        config_changed=true
+    fi
+done < <(sudo find "${CONFIG_DIR}/packages" -maxdepth 1 -name '*.yaml' -printf '%f\n' 2>/dev/null)
 
 for f in "${INCLUDE_FILES[@]}"; do
     if sudo test -e "${CONFIG_DIR}/${f}"; then
@@ -360,6 +428,38 @@ if ! $SKIP_SERVE; then
     echo "    tailscaled listening on ${ts_ip}:${TS_PORT}: ok"
 fi
 
+# ── Floors, areas and where the plug sensors live ────────────────
+#
+# These are in .storage, which this repo does not write. The running
+# instance is asked instead, which needs an administrator's token. It is
+# taken from the environment and never looked for: without one this
+# prints the command and carries on, because a deploy that cannot name
+# rooms is still a deploy.
+echo "==> Floors, areas and entity placement..."
+if [[ -n "${HOMEASSISTANT_TOKEN:-}" ]]; then
+    if $DRY_RUN; then
+        "${SCRIPT_DIR}/apply-inventory.py" | sed 's/^/    /'
+    else
+        # The HTTP listener answers before every integration has loaded,
+        # so straight after a restart the plug sensors may not be in the
+        # registry yet. Asked again rather than slept through.
+        for attempt in 1 2 3; do
+            plan="$("${SCRIPT_DIR}/apply-inventory.py" --apply)" || {
+                sed 's/^/    /' <<<"${plan}"
+                echo "Error: apply-inventory.py failed." >&2
+                exit 1
+            }
+            grep -q 'not in Home Assistant yet' <<<"${plan}" || break
+            [[ "${attempt}" -lt 3 ]] && sleep 15
+        done
+        sed 's/^/    /' <<<"${plan}"
+    fi
+else
+    echo "    HOMEASSISTANT_TOKEN is not set; skipped. To do it by hand:"
+    echo "      HOMEASSISTANT_TOKEN=... ./apply-inventory.py          # the plan"
+    echo "      HOMEASSISTANT_TOKEN=... ./apply-inventory.py --apply"
+fi
+
 echo
 echo "==> Done."
 echo "    UI:   https://${host}:${TS_PORT}/  (tailnet only)"
@@ -392,8 +492,7 @@ echo "      5. Profile > Security > create a long-lived access token."
 echo "         Put it in ~/.hermes/.env as HOMEASSISTANT_TOKEN with an"
 echo "         editor -- do not echo it, this box is imaged to S3"
 echo "         nightly and there is no need for bash history as well."
-echo "         Then ../hermes/deploy.sh, which restarts all three"
-echo "         hermes units, not just the gateway."
+echo "         Then ../hermes/deploy.sh, which restarts the gateway."
 echo "      6. Prove it: hermes mcp test homeassistant"
 echo "         'hermes mcp list' reports the config, not a connection."
 echo "         Expect a connection with no entity tools until step 7;"

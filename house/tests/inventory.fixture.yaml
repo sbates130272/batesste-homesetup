@@ -1,0 +1,70 @@
+# A made-up house, in the shape of ../inventory.yaml.
+#
+# The real inventory is encrypted, so CI cannot read it and neither can
+# anyone without the key. This is what the scripts are exercised against
+# instead: every kind of entry the real file has, and nothing that is
+# true of anywhere. Keep it boring.
+
+floors:
+  main-floor:
+    name: Main Floor
+    level: 0
+
+rooms:
+  living-room:
+    name: Living Room
+    floor: main-floor
+    icon: mdi:sofa
+  kitchen:
+    name: Kitchen
+    floor: main-floor
+    icon: mdi:stove
+  master-bedroom:
+    name: Master Bedroom
+    floor: main-floor
+    icon: mdi:bed
+  spare-bedroom:
+    name: Spare Bedroom
+    floor: main-floor
+    icon: mdi:bed
+  hall-closet:
+    name: Hall Closet
+    floor: main-floor
+
+devices:
+  example-server:
+    kind: host
+    room: hall-closet
+  example-desktop:
+    kind: host
+    room: spare-bedroom
+  kitchen-speaker:
+    kind: speaker
+    name: Kitchen Speaker
+    room: kitchen
+
+  # A plug that powers a host: the name is the host's.
+  example-plug-a:
+    kind: plug
+    name: example-server
+    room: hall-closet
+    powers: example-server
+    status: active
+  example-plug-b:
+    kind: plug
+    name: example-desktop
+    room: spare-bedroom
+    powers: example-desktop
+    status: active
+  # A plug whose name already starts with its room, so the room is not
+  # prefixed a second time in HomeKit.
+  example-plug-c:
+    kind: plug
+    name: Living Room Lamp
+    room: living-room
+    status: unused
+  # A plug nobody has placed yet.
+  example-plug-d:
+    kind: plug
+    name: Spare
+    status: unused

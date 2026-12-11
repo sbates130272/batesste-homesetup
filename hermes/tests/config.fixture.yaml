@@ -1,0 +1,40 @@
+# A stand-in for ~/.hermes/config.yaml after a bad rewrite: the shapes
+# apply-model-config.py exists to repair, around keys it must not touch.
+_config_version: 57
+model:
+  default: SomeOtherModel
+  provider: custom
+  base_url: https://example.invalid/v1
+  api_key: fixture-secret-do-not-print
+custom_providers:
+  - name: lemonade
+    base_url: https://example.invalid/v1
+providers:
+  custom:lemonade:
+    api: https://example.invalid/v1
+  snoc-strix:
+    request_timeout_seconds: 600
+    models_discovered: true
+display:
+  skin: daylight
+  whatsapp:
+    enabled: true
+skills:
+  external_dirs:
+    - ~/.hermes/skills/custom
+  hooks[0]: session-title-clamp
+timezone: America/Edmonton
+dashboard:
+  basic_auth:
+    username: fixture-user
+    password_hash: fixture-secret-do-not-print
+command_allowlist:
+  - answered always at a prompt
+mcp_servers:
+  stale-npx:
+    command: npx
+    args: [some-server]
+plugins:
+  enabled:
+    - google
+    - qqbot

@@ -3035,7 +3035,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Scrape state of the AMD LLM usage reporter on amd-laptop (10.0.0.107:9876). Read it the way the Cursor and OpenAI tiles are read -- up=1 only means the endpoint answered. This reporter republishes a cached 30-day report from the gateway API, so it keeps serving happily when that fetch has been failing for days. Last Successful Fetch on the AMD LLM Metrics dashboard is the tile that actually catches that.",
+      "description": "Scrape state of the AMD LLM usage reporter on amd-laptop (10.0.0.249:9876). Read it the way the Cursor and OpenAI tiles are read -- up=1 only means the endpoint answered. This reporter republishes a cached 30-day report from the gateway API, so it keeps serving happily when that fetch has been failing for days. Last Successful Fetch on the AMD LLM Metrics dashboard is the tile that actually catches that.",
       "fieldConfig": {
         "defaults": {
           "color": {

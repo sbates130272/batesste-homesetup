@@ -16,7 +16,6 @@ directive binds is what separates them. This is deliberate — do not
 | `10.0.0.15:1080`    | LAN             | proxy to `127.0.0.1:1080`         |
 | `10.0.0.15:9090`    | LAN             | Prometheus, **no auth**           |
 | `127.0.0.1:9090`    | Tailscale serve | Prometheus, basic auth            |
-| `127.0.0.1:9120`    | Tailscale serve | Hermes dashboard Host/Origin shim |
 | `127.0.0.1:8080`    | Tailscale Funnel| `/grafana/` and `/prometheus/` mux |
 
 The Prometheus pair is the clearest example: the unauthenticated vhost
@@ -160,36 +159,20 @@ loudly — nginx binds an address that never materialises and quietly
 serves nothing. A DHCP reservation for `snoc-beelink` on the router is
 the safeguard.
 
-### The WebSocket path through the dashboard shim is unverified
+### The Hermes dashboard shim is retired
 
-`sites-available/hermes-dashboard` rewrites `Origin` as well as `Host`
-so the dashboard's WebSocket guard accepts a tailnet request. The HTTP
-side is confirmed — every path returns the same status through the shim
-as it does on loopback — but the WebSocket handshake could not be
-tested from the command line, because a tokenless handshake is refused
-before the Origin check is reached and the session token is only handed
-out to a real browser session. If live updates in the dashboard ever
-stall over the tailnet, this shim is the first thing to suspect.
+Until December 2026 a vhost on `127.0.0.1:9120` sat between `tailscale
+serve :9119` and the Hermes dashboard. It rewrote `Host` and `Origin`
+for a DNS-rebinding guard that had no allowed-hosts setting, and later
+stated `X-Forwarded-Proto: https` so the dashboard would harden its
+cookies.
 
-It has since been exercised from a real client, though not from a
-browser. On 2026-11-19 the Hermex iOS app signed in through this shim
-and `~/.hermes/logs/dashboard-auth.log` recorded `login_success`
-followed by `ws_ticket_minted`. The dashboard's own live updates in a
-desktop browser over the tailnet remain unchecked.
-
-### The dashboard shim states the scheme itself
-
-`X-Forwarded-Proto` in `sites-available/hermes-dashboard` is the literal
-`https`, not `$scheme`. The listener is plain HTTP, so `$scheme` told the
-dashboard every request was `http`, and the dashboard withholds `Secure`
-and the `__Host-` cookie prefix on that basis — for sessions that were
-TLS all the way from the browser's side. Since the update to Hermes
-0.23.2 this is the only job the shim still clearly does; the `Host`
-rewrite it was written for has become optional. Whether `tailscale
-serve` pointed straight at 9119 would send the right header on its own
-has not been captured.
-
-See [the hermes README.md](../hermes/README.md) for the rest of that
-story.
+Neither job is left. The dashboard accepts the hostname of its
+configured public URL, and `tailscale serve` was measured on 2026-12-10
+forwarding `Host` verbatim with `X-Forwarded-Proto: https`, which the
+dashboard trusts from loopback. Serve points straight at
+`127.0.0.1:9119` and the vhost is gone from this folder and from
+`/etc/nginx`. See [the hermes README.md](../hermes/README.md) for the
+history.
 
 [ref-tailscale]: https://tailscale.com/

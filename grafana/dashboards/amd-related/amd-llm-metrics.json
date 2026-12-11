@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Usage and approximate spend on the AMD internal LLM gateway, scraped from the reporter on amd-laptop (10.0.0.107:9876, job amd-llm-exporter).\n\nRead every number here as a window total, not a rate. The reporter republishes the gateway's own 30-day rolling report (amd_llm_window_days), and publishes it as a gauge -- so rate() and increase() are meaningless on these series, and a value that falls has not lost data, it has aged out of the back of the window. Anything labelled \"per day\" on this dashboard is a same-series offset, which is net of that ageing; see the panel description.\n\nThe charge figures are the gateway's own approximation, not an invoice.",
+  "description": "Usage and approximate spend on the AMD internal LLM gateway, scraped from the reporter on amd-laptop (10.0.0.249:9876, job amd-llm-exporter).\n\nRead every number here as a window total, not a rate. The reporter republishes the gateway's own 30-day rolling report (amd_llm_window_days), and publishes it as a gauge -- so rate() and increase() are meaningless on these series, and a value that falls has not lost data, it has aged out of the back of the window. Anything labelled \"per day\" on this dashboard is a same-series offset, which is net of that ageing; see the panel description.\n\nThe charge figures are the gateway's own approximation, not an invoice.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,

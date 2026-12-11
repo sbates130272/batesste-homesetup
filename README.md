@@ -17,7 +17,7 @@ more information.
 The [homebridge](./homebridge) folder version-controls the
 [Homebridge][ref-homebridge] setup on `snoc-beelink`, which lets
 [Apple HomeKit][ref-homekit] talk to all my home automation devices —
-Eufy cameras, Govee lights, Wemo outlets, Emporia energy monitors and
+Eufy cameras, Govee leak sensors, Wemo outlets, Emporia energy monitors and
 per-person presence.
 
 It is an apt install from `repo.homebridge.io`, not the docker one an
@@ -37,6 +37,17 @@ importing the Homebridge accessories over HomeKit — a route the
 already-paired bridges close — and exposes what it has to the
 [Hermes](./hermes) agent over MCP. See [the
 README.md](./home-assistant/README.md) for more information.
+
+# House
+
+The [house](./house) folder names the rooms and devices of the house
+once, in `inventory.yaml`, and generates or pushes the copies the other
+folders need: the Emporia plug labels for Prometheus and Homebridge,
+and the floors, areas and plug sensors in Home Assistant. The inventory
+is encrypted with git-crypt, as are who lives here and the photographs
+of the rooms; the code and a made-up house for the tests are not. See
+[the README.md](./house/README.md) for what it reaches and what still
+has to be done by hand in the Apple Home app.
 
 # SSL Certificate
 
@@ -175,8 +186,10 @@ this house is the plug names, so those live here in
 cd prometheus/emvue-exporter
 ./deploy.sh
 ```
-The Emporia SmartPlugs dashboard names every plug from that file, so
-renaming a plug or adding one is a change to it alone.
+The Emporia SmartPlugs dashboard names every plug from that file. The
+file is generated from [`house/inventory.yaml`](./house/inventory.yaml),
+so renaming a plug or adding one is a change there, followed by
+`house/render.py`.
 
 Every scrape target is listed by hand in
 `prometheus/targets/<job>.json`. An [Avahi][ref-avahi] mDNS
@@ -281,9 +294,9 @@ it lands in a separate slot category and so costs none of the three.
 
 Hermes owns its own install directory and rewrites its config on every
 update, so the folder does not template that config — it holds the
-decisions that would otherwise be lost (the model routing, the
-credential sync, the dashboard's loopback bind, the health checks) and a
-`deploy.sh` that re-asserts them idempotently.
+decisions that would otherwise be lost (the model routing, the MCP
+servers, the gateway's listeners and plugins, the credential sync, the
+health checks) and a `deploy.sh` that re-asserts them idempotently.
 
 The Lemonade API key lives in three places and all three have to agree.
 When they drifted, every model call returned `HTTP 401` and every

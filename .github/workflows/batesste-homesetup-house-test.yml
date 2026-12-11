@@ -1,0 +1,122 @@
+name: batesste-homesetup
+on:
+  pull_request:
+    paths:
+      - 'house/**'
+      - '!house/README.md'
+      - '!house/photos/README.md'
+      # The rules that decide what under house/ is encrypted.
+      - '.gitattributes'
+      # Generated from the inventory, so a hand edit to it has to
+      # fail here and not only on the next render.
+      - 'prometheus/emvue-exporter/labels.json'
+      # render.py checks the inventory's bridges against this.
+      - 'homebridge/config.redacted.json'
+      - 'home-assistant/apply-inventory.py'
+      - 'home-assistant/apply-inventory.fixture.json'
+      - 'home-assistant/tests/**'
+      # Generated from the inventory, like labels.json.
+      - 'home-assistant/packages/**'
+
+jobs:
+  house-test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+
+      - name: Install PyYAML
+        run: |
+          pip install pyyaml --quiet
+
+      - name: Check private files are encrypted
+        run: |
+          # There is no git-crypt key on a runner, so every file the
+          # filter covers is checked out as the blob that was
+          # committed, and an encrypted blob starts with git-crypt's
+          # magic. One that does not was staged before its rule
+          # existed, or from a path the rule missed, and is sitting in
+          # a public repository in the clear.
+          for f in house/inventory.yaml house/private.yaml \
+                   house/generated/house.md house/photos/example.jpg; do
+            attr="$(git check-attr filter -- "${f}" | sed 's/.*: //')"
+            if [ "${attr}" != "git-crypt" ]; then
+              echo "Error: .gitattributes no longer encrypts ${f}."
+              exit 1
+            fi
+          done
+          fail=0
+          while IFS= read -r f; do
+            attr="$(git check-attr filter -- "${f}" | sed 's/.*: //')"
+            [ "${attr}" = "git-crypt" ] || continue
+            if [ "$(head -c 9 "${f}" | tail -c 8)" != "GITCRYPT" ]; then
+              echo "Error: ${f} is committed unencrypted."
+              fail=1
+            else
+              echo "Encrypted: ${f}"
+            fi
+          done < <(git ls-files house)
+          exit "${fail}"
+
+      - name: Check the real inventory is skipped, not misread
+        run: |
+          # The inventory is ciphertext here. --check has to say so and
+          # pass; whether labels.json and packages/house.yaml still
+          # match it can only be answered where the key is, which is
+          # why home-assistant/deploy.sh asks the same question before
+          # it installs anything.
+          ./house/render.py --check | tee /tmp/check.txt
+          grep -q 'git-crypt ciphertext' /tmp/check.txt
+
+      - name: Render a made-up house
+        run: |
+          # The code paths the real inventory takes, on a fixture CI
+          # can read: validate, then write all four generated files
+          # and require each to parse.
+          out="$(mktemp -d)"
+          ./house/render.py \
+              --inventory house/tests/inventory.fixture.yaml \
+              --private "${out}/absent.yaml" \
+              --homebridge-config "${out}/absent.json" \
+              --labels "${out}/labels.json" \
+              --summary "${out}/house.md" \
+              --ha-package "${out}/house.yaml" \
+              --homekit-rooms "${out}/homekit-rooms.json"
+          python3 -c "
+          import json, sys, yaml
+          out = sys.argv[1]
+          labels = json.load(open(out + '/labels.json'))
+          rooms = json.load(open(out + '/homekit-rooms.json'))
+          rest = yaml.safe_load(open(out + '/house.yaml'))['rest'][0]
+          assert len(labels) == 4, labels
+          assert len(rest['sensor']) == 4 and len(rest['binary_sensor']) == 4
+          # A name that starts with its room is not prefixed again, and
+          # a plug with no room is not assigned one.
+          assert {'accessory': 'Living Room Lamp', 'room': 'Living Room'} in rooms
+          assert {'accessory': 'Hall Closet example-server', 'room': 'Hall Closet'} in rooms
+          assert len(rooms) == 3, rooms
+          print('rendered and parsed:', len(labels), 'plugs')
+          " "${out}"
+
+      - name: Validate apply-inventory.py plans offline
+        run: |
+          python3 -m py_compile home-assistant/apply-inventory.py
+          # No Home Assistant on a runner. The registry fixture has one
+          # area the inventory lacks, which must be reported and left
+          # alone rather than planned for removal.
+          ./home-assistant/apply-inventory.py \
+              --inventory house/tests/inventory.fixture.yaml \
+              --registry-file home-assistant/apply-inventory.fixture.json \
+            | tee /tmp/plan.txt
+          grep -q 'left alone: Garage' /tmp/plan.txt
+          ! grep -qi 'delete\|remove' /tmp/plan.txt
+
+      # The plan carried out, against a stand-in that answers the same
+      # websocket commands: an apply, then a second plan that must find
+      # nothing left to do.
+      - name: Apply the plan to a fake Home Assistant
+        run: |
+          ./home-assistant/tests/apply-inventory-test.py

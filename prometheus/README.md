@@ -229,6 +229,12 @@ restarts the unit. The exporter reads the file once at
 startup, so a label change needs that restart — a reload
 will not do.
 
+`labels.json` is generated. The plugs and the rooms they are
+in are named in [`../house/inventory.yaml`](../house/inventory.yaml),
+and [`../house/render.py`](../house/render.py) writes this file
+from it; CI fails if the two disagree. Edit the inventory, run
+`render.py`, then deploy as above.
+
 The `name` label is load-bearing: the Emporia SmartPlugs
 dashboard is three panels driven by one query each with a
 legend format of `{{name}}`, so a plug added to the account
@@ -437,7 +443,7 @@ dashboards work around this.
 **Manual target only, and an IP rather than a name.**
 `amd-laptop` does not resolve from `snoc-beelink` — no mDNS,
 no `/etc/hosts` entry — which is why `node` and
-`amd-gpu-metrics-exporter` also carry `10.0.0.107` literally.
+`amd-gpu-metrics-exporter` also carry `10.0.0.249` literally.
 Adding a `/etc/hosts` entry on the beelink would let the
 target use a name instead, but nothing else here depends on
 resolving it.

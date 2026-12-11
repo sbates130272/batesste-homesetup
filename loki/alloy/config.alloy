@@ -61,7 +61,7 @@ loki.source.journal "read" {
 
   // LOKI_HOST_LABEL rather than constants.hostname, because a
   // couple of machines answer to a kernel hostname that is not
-  // their homelab name -- amd-laptop reports APCAN-MQ60818VV.
+  // their homelab name -- amd-laptop reports APCAN-CG6421S1P.
   // Prometheus already fights this: prometheus.yml rewrites
   // hsa-snoop's host label onto server_name for exactly the same
   // reason. Keeping the label equal to server_name is what lets

@@ -14,12 +14,18 @@ LOKI_HOST_TS="snoc-beelink.fold-leaffish.ts.net"
 
 # Kernel hostname -> homelab name, for the machines where they
 # differ. amd-laptop is a corporate build and answers to
-# APCAN-MQ60818VV; labelling logs with that would leave it
+# APCAN-CG6421S1P; labelling logs with that would leave it
 # unjoinable to every Prometheus metric, which is keyed on
 # server_name. Anything not listed keeps its own short hostname.
+#
+# Two entries because the laptop was replaced in December 2026 by an
+# identical one with a new hostname and address. The first is the
+# machine it replaced, kept so that re-running this there before it
+# is wiped does not start a second stream under its corporate name.
 declare -A HOST_LABELS
 HOST_LABELS=(
     ["APCAN-MQ60818VV"]="amd-laptop"
+    ["APCAN-CG6421S1P"]="amd-laptop"
 )
 
 usage() {

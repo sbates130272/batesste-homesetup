@@ -1,0 +1,10 @@
+{
+  "floors": [
+    {"floor_id": "ground", "name": "Ground", "level": 0, "icon": null, "aliases": []}
+  ],
+  "areas": [
+    {"area_id": "living_room", "name": "living room", "floor_id": null, "picture": null, "icon": null, "aliases": [], "labels": []},
+    {"area_id": "master_bedroom", "name": "Master Bedroom", "floor_id": "ground", "picture": null, "icon": "mdi:bed", "aliases": [], "labels": []},
+    {"area_id": "garage", "name": "Garage", "floor_id": "ground", "picture": null, "icon": null, "aliases": [], "labels": []}
+  ]
+}

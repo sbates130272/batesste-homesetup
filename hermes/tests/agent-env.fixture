@@ -1,0 +1,4 @@
+LEMONADE_API_KEY=fixture-stale-value
+KEEP_ME=1
+# TELEGRAM_BOT_TOKEN=fixture-commented
+HERMES_CUSTOM_EXAMPLE_API_KEY=fixture-generated

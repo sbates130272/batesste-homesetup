@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Merge this repo's Hermes config overlays into ~/.hermes/config.yaml.
 
-Five files, each owning one decision: models.yaml the model routing,
+Six files, each owning one decision: models.yaml the model routing,
 mcp.yaml the MCP servers, computer-use.yaml the computer-use toolset and Bot Screen,
 approvals.yaml the permanent approval allowlist, voice.yaml the STT and
-TTS providers.
+TTS providers, gateway.yaml the Webapp listener, the WhatsApp bridge port
+and the plugins that must stay enabled.
 
 The Hermes installer owns config.yaml: it rewrites it on every update and
 adds keys as the schema version moves. So this does not template the file,
@@ -24,10 +25,15 @@ in this repo was able to remove them. mcp.yaml names the whole set.
 `command_allowlist` is replaced for the same reason, and gets it for free:
 it is a list, and deep_merge replaces lists.
 
+`plugins.enabled` is the one list that is NOT replaced. Hermes adds its
+own default plugins to it on update, so gateway.yaml names only the ones
+this deployment needs and they are appended if missing.
+
 Usage:
     ./apply-model-config.py [--dry-run] [--config PATH] [--models PATH]
                             [--mcp PATH] [--computer-use PATH]
                             [--approvals PATH] [--voice PATH]
+                            [--gateway PATH]
 """
 
 import argparse
@@ -56,6 +62,20 @@ MODEL_KEYS_TO_DROP = ("base_url", "api_key", "context_length")
 TOP_LEVEL_KEYS_TO_DROP = ("custom_providers",)
 PROVIDER_KEYS_TO_DROP = ("custom:lemonade", "custom:lemonade-gaming")
 
+# Keys found in the live config on 2026-12-10 that nothing reads, as paths.
+# `skills.hooks[0]` is a literal key a `hermes config set skills.hooks[0]`
+# left behind; `display.whatsapp` is a copy of platforms.whatsapp one level
+# off; a timeout under a named provider is never consulted (see
+# models.yaml, providers.custom).
+DEAD_PATHS = (
+    ("skills", "hooks[0]"),
+    ("display", "whatsapp"),
+    ("providers", "snoc-strix", "request_timeout_seconds"),
+)
+
+# How many of this script's own backups to keep per config file.
+BACKUP_KEEP = 5
+
 # Pushed down into every profile so they route through the same endpoint
 # and the same resident model as the main agent.
 PROFILE_SHARED_KEYS = ("providers", "agent")
@@ -68,6 +88,7 @@ DEFAULT_MCP = HERE / "mcp.yaml"
 DEFAULT_COMPUTER_USE = HERE / "computer-use.yaml"
 DEFAULT_APPROVALS = HERE / "approvals.yaml"
 DEFAULT_VOICE = HERE / "voice.yaml"
+DEFAULT_GATEWAY = HERE / "gateway.yaml"
 
 
 def deep_merge(base, overlay):
@@ -108,8 +129,15 @@ def print_diff(before, after, label):
 
 
 def write_yaml(path, data):
-    backup = path.with_suffix(f".yaml.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    # Beside Hermes' own config backups, not beside config.yaml: thirty of
+    # these had piled up at the top of ~/.hermes by December 2026 because
+    # nothing ever removed one.
+    backup_dir = path.parent / "backups" / "config"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / f"{path.name}.deploy.{time.strftime('%Y%m%d-%H%M%S')}"
     shutil.copy2(path, backup)
+    for old in sorted(backup_dir.glob(f"{path.name}.deploy.*"))[:-BACKUP_KEEP]:
+        old.unlink()
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(yaml.safe_dump(data, sort_keys=False, default_flow_style=False,
                                   width=100, allow_unicode=True))
@@ -133,7 +161,14 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
     for key in replace_keys:
         if key in overlay and isinstance(config.get(key), dict):
             config[key] = {}
+    overlay = copy.deepcopy(overlay)
+    ensure_plugins = (overlay.get("plugins") or {}).pop("enabled", None) or []
+    if "plugins" in overlay and not overlay["plugins"]:
+        del overlay["plugins"]
     deep_merge(config, overlay)
+    if ensure_plugins:
+        enabled = config.setdefault("plugins", {}).setdefault("enabled", [])
+        enabled.extend(name for name in ensure_plugins if name not in enabled)
 
     # Hermes keeps this list sorted and rewrites it whenever an approval is
     # answered "always". Written in approvals.yaml's own order, every apply
@@ -149,9 +184,15 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
     if isinstance(config.get("providers"), dict):
         for key in PROVIDER_KEYS_TO_DROP:
             config["providers"].pop(key, None)
+    for *parents, leaf in DEAD_PATHS:
+        node = config
+        for key in parents:
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            node.pop(leaf, None)
 
     if config == before:
-        print(f"{label} already matches models.yaml -- nothing to do")
+        print(f"{label} already matches the overlays -- nothing to do")
         return False
 
     print_diff(before, config, label)
@@ -159,7 +200,7 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
         return True
 
     backup = write_yaml(path, config)
-    print(f"\nwrote {path} (previous version at {backup.name})")
+    print(f"\nwrote {path} (previous version at {backup})")
     return True
 
 
@@ -179,6 +220,9 @@ def main():
                         help="permanent approval allowlist; skipped if the file is absent")
     parser.add_argument("--voice", type=pathlib.Path, default=DEFAULT_VOICE,
                         help="STT and TTS providers; skipped if the file is absent")
+    parser.add_argument("--gateway", type=pathlib.Path, default=DEFAULT_GATEWAY,
+                        help="Webapp listener, bridge port and required plugins; "
+                             "skipped if the file is absent")
     args = parser.parse_args()
 
     if not args.config.exists():
@@ -210,6 +254,10 @@ def main():
     # provider would be a second whisper model resident for the same microphone.
     if args.voice.exists():
         deep_merge(desired, yaml.safe_load(args.voice.read_text()) or {})
+
+    # Not pushed down either: there is one gateway and one Webapp listener.
+    if args.gateway.exists():
+        deep_merge(desired, yaml.safe_load(args.gateway.read_text()) or {})
 
     changed = apply_to(args.config, desired, "config.yaml", args.dry_run,
                        replace_keys=("mcp_servers",))

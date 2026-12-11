@@ -97,7 +97,7 @@ as a local check can honestly go.
 | Plugin                                   | Devices                     |
 | ---------------------------------------- | --------------------------- |
 | `homebridge-eufy-security`               | Cameras and doorbell        |
-| `@homebridge-plugins/homebridge-govee`   | Lights                      |
+| `@homebridge-plugins/homebridge-govee`   | Water leak sensors          |
 | `@homebridge-plugins/homebridge-wemo`    | Outlets                     |
 | `homebridge-emporia`                     | Energy monitors, EV charger |
 | `homebridge-network-presence`            | Per-person presence sensors |
@@ -174,13 +174,27 @@ and every future upgrade.
 [`emporia-names.sh`](./emporia-names.sh) sets each plug's Homebridge
 name to `<location> <name>` from
 [`labels.json`](../prometheus/emvue-exporter/labels.json), so a plug is
-named once and reads the same in Grafana and in the Home app.
+named once and reads the same in Grafana and in the Home app. That file
+is itself generated from [`../house/inventory.yaml`](../house/inventory.yaml),
+which is where a plug or a room is actually named, and which also lists
+the seven bridges here and what each carries.
 
-HomeKit has no way for a bridge to say which room an accessory is in;
-that is assigned by hand in the Home app. The room goes in front of the
-name instead, because Home hides a leading room name on the tile once
-the accessory is in that room. That only works if `location` is spelled
-exactly as the room is in Home.
+HomeKit has no way for a bridge to say which room an accessory is in,
+and no plugin can add one: rooms are kept by the Home app, and a new
+accessory on a bridge starts in the bridge's room. The room goes in
+front of the name instead, because Home hides a leading room name on
+the tile once the accessory is in that room. That only works if the
+room's `name` in the inventory is spelled exactly as the room is in
+Home.
+
+Moving the plugs into their rooms is therefore done from the Apple
+side, once. [`../house/README.md`](../house/README.md#what-it-cannot-reach)
+has the generated assignment list and the Mac command that carries it
+out. What this side can do is not undo it: `homebridge-emporia`
+derives each accessory's identity from the Emporia device id, so a
+rename keeps the room, and from the release after 1.3.0 it no longer
+removes an accessory from HomeKit because Emporia gave one short
+answer.
 
 ```console
 $ ./emporia-names.sh --dry-run

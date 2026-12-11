@@ -13,6 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEMONADE_HEALTH="${LEMONADE_HEALTH:-$SCRIPT_DIR/lemonade_health.sh}"
+FALLBACK_CHECK="${FALLBACK_CHECK:-$SCRIPT_DIR/fallback_check.sh}"
 FAILURES=0
 
 fail() { echo "[FAIL] $*"; FAILURES=$((FAILURES + 1)); }
@@ -90,6 +91,47 @@ check_lemonade() {
   fi
 }
 
+check_fallback() {
+  if [ -x "$FALLBACK_CHECK" ]; then
+    if out=$(bash "$FALLBACK_CHECK" 2>&1); then
+      echo "[PASS] $out"
+    else
+      fail "$out"
+    fi
+  else
+    fail "fallback check script not found: $FALLBACK_CHECK"
+  fi
+}
+
+# `hermes mcp list` reports the config, not a connection: two servers sat
+# dead for months showing as enabled. `mcp test` actually connects, and
+# exits non-zero when it cannot. The names come from the live config so
+# this cannot drift from mcp.yaml.
+check_mcp() {
+  local config="${HERMES_CONFIG:-${HERMES_HOME:-$HOME/.hermes}/config.yaml}"
+  local hermes_bin names name
+  hermes_bin="$(command -v hermes || true)"
+  [ -n "$hermes_bin" ] || hermes_bin="${HERMES_HOME:-$HOME/.hermes}/hermes-agent/.hermes/bin/hermes"
+  if [ ! -x "$hermes_bin" ]; then
+    fail "MCP: hermes CLI not found"
+    return 0
+  fi
+  names=$(python3 -c 'import sys, yaml
+print(" ".join((yaml.safe_load(open(sys.argv[1])) or {}).get("mcp_servers") or {}))' \
+    "$config" 2>/dev/null || true)
+  if [ -z "$names" ]; then
+    fail "MCP: no servers in $config (a config rewrite dropped them once before)"
+    return 0
+  fi
+  for name in $names; do
+    if timeout 60 "$hermes_bin" mcp test "$name" >/dev/null 2>&1; then
+      echo "[PASS] MCP server ${name} connects"
+    else
+      fail "MCP server ${name} did not connect (hermes mcp test ${name})"
+    fi
+  done
+}
+
 check_container "batesste-firefly-iii-core"
 check_container "batesste-firefly-iii-db"
 check_container "batesste-firefly-iii-importer"
@@ -103,6 +145,8 @@ check_dashboard
 
 check_disk
 check_lemonade
+check_fallback
+check_mcp
 
 if [ "$FAILURES" -gt 0 ]; then
   echo "Service health: FAIL ($FAILURES issues)"

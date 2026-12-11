@@ -110,7 +110,7 @@ scrape_configs:
     # card_model rule that follows can match on homelab names.
     metric_relabel_configs:
       # The exporter stamps every sample with gethostname(), which
-      # on amd-laptop is APCAN-MQ60818VV. Left alone that label
+      # on amd-laptop is APCAN-CG6421S1P. Left alone that label
       # joins to nothing: every dashboard and every other job keys
       # on the server_name file_sd applies. Same normalisation the
       # hsa-snoop job does below, and the same reason Alloy ships
@@ -228,7 +228,7 @@ scrape_configs:
   # An IP rather than a name: amd-laptop does not resolve from this
   # box (no mDNS, not in /etc/hosts), which is why every other job
   # targeting it -- node, amd-gpu-metrics-exporter -- also carries
-  # 10.0.0.107 literally.
+  # 10.0.0.249 literally.
   - job_name: amd-llm-exporter
     scrape_interval: 60s
     file_sd_configs:
@@ -399,7 +399,7 @@ scrape_configs:
   #
   # The IP, not a name: amd-laptop does not resolve from the
   # beelink, the same reason node.json and alloy.json address it
-  # as 10.0.0.107. Its kernel hostname is APCAN-MQ60818VV, so the
+  # as 10.0.0.249. Its kernel hostname is APCAN-CG6421S1P, so the
   # server_name label is set explicitly, as everywhere else.
   #
   # Two things had to be true on the host for this to work, and
@@ -428,6 +428,6 @@ scrape_configs:
       type: Bearer
       credentials_file: /etc/prometheus/secrets/lemonade-api-key
     static_configs:
-      - targets: ['10.0.0.107:13306']
+      - targets: ['10.0.0.249:13306']
         labels:
           server_name: amd-laptop
