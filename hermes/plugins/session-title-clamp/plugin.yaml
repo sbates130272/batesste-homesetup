@@ -1,0 +1,8 @@
+name: session-title-clamp
+description: Clamps session titles to 3 words, lowercase with hyphens
+author: Stephen Bates
+version: 1.0.0
+platforms: [cli, gateway]
+tools: []
+provides_hooks: [on_session_start]
+entry: main.py:register
