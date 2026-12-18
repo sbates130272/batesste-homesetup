@@ -198,6 +198,23 @@ while IFS= read -r stale; do
     fi
 done < <(sudo find "${CONFIG_DIR}/packages" -maxdepth 1 -name '*.yaml' -printf '%f\n' 2>/dev/null)
 
+# Helper scripts (e.g. the Hermes webhook relay) mirror the same way
+# packages do: installed on change. No stale-removal here on purpose --
+# the directory also holds host-only files (the route secret) that the
+# repo must not delete.
+run sudo mkdir -p "${CONFIG_DIR}/scripts"
+for src in "${SCRIPT_DIR}"/scripts/*; do
+    [[ -f "${src}" ]] || continue
+    name="$(basename "${src}")"
+    if sudo cmp -s "${src}" "${CONFIG_DIR}/scripts/${name}" 2>/dev/null; then
+        echo "    scripts/${name} (unchanged)"
+    else
+        run sudo install -m 755 -o root -g root "${src}" "${CONFIG_DIR}/scripts/${name}"
+        echo "    scripts/${name}"
+        config_changed=true
+    fi
+done
+
 for f in "${INCLUDE_FILES[@]}"; do
     if sudo test -e "${CONFIG_DIR}/${f}"; then
         echo "    ${f} (exists)"

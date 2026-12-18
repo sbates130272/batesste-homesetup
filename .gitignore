@@ -1,5 +1,10 @@
 *~
 *.secrets
+# The Hermes webhook relay's route secret lives next to its script
+# (home-assistant/scripts/.webhook_secret, host-only, chmod 600).
+# `*.secrets` above does not match it — different suffix — so it needs
+# its own rule or `git add home-assistant/scripts/` would commit it.
+.webhook_secret
 .aws.creds.env
 
 # Compiled aspell dictionary, produced by a local pyspelling run
