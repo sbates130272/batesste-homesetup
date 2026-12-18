@@ -21,6 +21,9 @@ command_allowlist:
   - overwrite system config
   - overwrite system file via tee
   - stop/restart system service
+  # Captured 2026-12-18 from the live config; the post-sync deploy.sh
+  # --dry-run offered to drop it, so it is pinned here like the rest.
+  - sudo with combined-flag privilege escalation
   - sudo with privilege flag (stdin/askpass/shell/list)
   - tirith:raw_ip_url
 
