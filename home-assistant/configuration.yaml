@@ -79,3 +79,14 @@ template:
         state: >
           {{ states.person | selectattr('state', 'eq', 'home')
              | list | count > 0 }}
+
+# Hermes webhook relay: lets automations push events to the Hermes
+# agent. The signing helper lives in scripts/hermes_webhook.py and reads
+# its route secret from scripts/.webhook_secret (host-only, chmod 600,
+# never in git). The webhook binds to 127.0.0.1 only; this container
+# uses host networking, so loopback reaches it directly.
+#
+# NOTE: the payload is passed through single quotes -- messages must not
+# contain apostrophes.
+shell_command:
+  hermes_webhook_notify: "python3 /config/scripts/hermes_webhook.py '{{ payload }}'"
