@@ -66,10 +66,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 4,
-        "w": 4,
         "x": 0,
-        "y": 0
+        "y": 0,
+        "w": 4,
+        "h": 4
       },
       "id": 1,
       "options": {
@@ -132,10 +132,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 4,
-        "w": 4,
         "x": 4,
-        "y": 0
+        "y": 0,
+        "w": 4,
+        "h": 4
       },
       "id": 2,
       "options": {
@@ -198,10 +198,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 4,
-        "w": 4,
         "x": 8,
-        "y": 0
+        "y": 0,
+        "w": 4,
+        "h": 4
       },
       "id": 3,
       "options": {
@@ -282,10 +282,10 @@
         ]
       },
       "gridPos": {
-        "h": 11,
-        "w": 12,
         "x": 12,
-        "y": 0
+        "y": 0,
+        "w": 12,
+        "h": 11
       },
       "id": 4,
       "options": {
@@ -398,10 +398,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 4
+        "y": 4,
+        "w": 12,
+        "h": 7
       },
       "id": 5,
       "options": {
@@ -450,6 +450,210 @@
         }
       ],
       "title": "Request Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sustained prompt (input) throughput per model and server: windowed rate of the prompt-token counter, summed over duplicate label series (recipe/device). Robust against the gauge metric's spikes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "showValues": false,
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 24,
+        "h": 13
+      },
+      "id": 103,
+      "options": {
+        "annotations": {
+          "clustering": -1,
+          "multiLane": false
+        },
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.0.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (server_name, model_name) (rate(lemonade_model_prompt_tokens_total{server_name=~\"$instance\", type=\"llm\"}[$__rate_interval]))",
+          "legendFormat": "{{server_name}} / {{model_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Prompt Tokens/Second",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sustained decode (output) throughput per model and server: windowed rate of the output-token counter, summed over duplicate label series (recipe/device). Robust against the gauge metric's spikes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "showValues": false,
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 24,
+        "h": 13
+      },
+      "id": 102,
+      "options": {
+        "annotations": {
+          "clustering": -1,
+          "multiLane": false
+        },
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.0.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (server_name, model_name) (rate(lemonade_model_output_tokens_total{server_name=~\"$instance\", type=\"llm\"}[$__rate_interval]))",
+          "legendFormat": "{{server_name}} / {{model_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Output Tokens/Second",
       "type": "timeseries"
     },
     {
@@ -511,10 +715,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 11
+        "y": 37,
+        "w": 12,
+        "h": 7
       },
       "id": 7,
       "options": {
@@ -613,10 +817,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 11
+        "y": 37,
+        "w": 12,
+        "h": 7
       },
       "id": 6,
       "options": {
@@ -736,10 +940,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 18
+        "y": 44,
+        "w": 12,
+        "h": 7
       },
       "id": 9,
       "options": {
@@ -860,10 +1064,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 18
+        "y": 44,
+        "w": 12,
+        "h": 7
       },
       "id": 8,
       "options": {
@@ -962,10 +1166,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 25
+        "y": 51,
+        "w": 12,
+        "h": 7
       },
       "id": 11,
       "options": {
@@ -1064,10 +1268,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 25
+        "y": 51,
+        "w": 12,
+        "h": 7
       },
       "id": 10,
       "options": {
@@ -1177,10 +1381,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 32
+        "y": 58,
+        "w": 12,
+        "h": 7
       },
       "id": 13,
       "options": {
@@ -1280,10 +1484,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 32
+        "y": 58,
+        "w": 12,
+        "h": 7
       },
       "id": 12,
       "options": {
@@ -1393,10 +1597,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 39
+        "y": 65,
+        "w": 12,
+        "h": 7
       },
       "id": 15,
       "options": {
@@ -1508,10 +1712,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 39
+        "y": 65,
+        "w": 12,
+        "h": 7
       },
       "id": 14,
       "options": {
@@ -1611,10 +1815,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 46
+        "y": 72,
+        "w": 12,
+        "h": 7
       },
       "id": 17,
       "options": {
@@ -1738,10 +1942,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 46
+        "y": 72,
+        "w": 12,
+        "h": 7
       },
       "id": 16,
       "options": {
@@ -1866,10 +2070,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 53
+        "y": 79,
+        "w": 12,
+        "h": 7
       },
       "id": 18,
       "options": {
@@ -1971,10 +2175,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 53
+        "y": 79,
+        "w": 12,
+        "h": 7
       },
       "id": 19,
       "options": {
@@ -2074,10 +2278,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 60
+        "y": 86,
+        "w": 12,
+        "h": 7
       },
       "id": 100,
       "options": {
@@ -2177,10 +2381,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 60
+        "y": 86,
+        "w": 12,
+        "h": 7
       },
       "id": 101,
       "options": {
