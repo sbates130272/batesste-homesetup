@@ -168,6 +168,21 @@ code=$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' \
 echo "    dashboard on 127.0.0.1:9119: HTTP ${code:-000}"
 [[ "${code}" == "200" ]] || STATUS=1
 
+# The service URL is the documented ingress: gateway.yaml's webapp.public_url
+# (https://hermes.fold-leaffish.ts.net), which svc:hermes proxies to
+# 127.0.0.1:9119. The listener answers only the hostname public_url declares
+# and tailscale serve forwards the Host header unchanged, so a public_url
+# that drifts away from the serve entry 400s here while the loopback check
+# above stays green. Override with HERMES_WEBAPP_SERVICE_URL.
+SERVICE_URL="${HERMES_WEBAPP_SERVICE_URL:-https://hermes.fold-leaffish.ts.net}"
+code=$(curl -s --noproxy '*' -m 8 -o /dev/null -w '%{http_code}' \
+    "${SERVICE_URL}/api/status" 2>/dev/null) || true
+echo "    service URL ${SERVICE_URL}/api/status: HTTP ${code:-000}"
+if [[ "${code}" != "200" ]]; then
+    echo "    (check that 'tailscale serve status' svc:hermes and webapp.public_url name the same host)"
+    STATUS=1
+fi
+
 if ! ${ENV_OK:-true}; then
     echo "    environment: required variables are missing (see above)"
     STATUS=1

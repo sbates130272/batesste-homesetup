@@ -10,18 +10,28 @@
 # and session secret stay in config.yaml and out of this repository.
 
 # The Webapp the gateway serves since the backend migration. Loopback
-# only: `tailscale serve :9119` is the way in, and public_url is both the
+# only: `tailscale serve` is the way in, and public_url is both the
 # sign-in gate's trigger and the one hostname the listener accepts
-# besides loopback. Hermex and a browser must use exactly this address.
+# besides loopback -- its Host check (web_server_boundary) rejects
+# anything else, and tailscale serve forwards the incoming Host
+# unchanged, so the serve entry and public_url must name the same host.
+#
+# 2026-12-19: set to the tailnet SERVICE url -- `svc:hermes` proxies
+# https://hermes.fold-leaffish.ts.net to 127.0.0.1:9119 -- so browsers
+# on other tailnet nodes use the service name, no port. This is what
+# the live config carried on 2026-12-18; this file had drifted to the
+# machine-name url and the next apply would have reverted it.
 webapp:
   enabled: true
   host: 127.0.0.1
   port: 9119
-  public_url: https://snoc-beelink.fold-leaffish.ts.net:9119
+  public_url: https://hermes.fold-leaffish.ts.net
 
-# The gateway reads webapp.public_url and ignores this one. It is kept in
-# step because the standalone `hermes dashboard` reads it, and because it
-# is the key Hermex's own setup text names.
+# The gateway's Webapp listener reads webapp.public_url and ignores this
+# one; the standalone `hermes dashboard` reads this. NOT kept in step with
+# webapp.public_url anymore (2026-12-19): Hermex's setup text names this
+# key and the phone is configured with the :9119 address, which is what
+# the dashboard surface answers to.
 dashboard:
   public_url: https://snoc-beelink.fold-leaffish.ts.net:9119
 
@@ -57,6 +67,16 @@ platform_hints:
 #                                paired. Its owner_number setting is a
 #                                phone number and stays out of this file.
 #   hermes-mobile-app-connector  Push and device tools for the mobile app.
+#   advanced-delegation          Model/profile routes for delegate_task
+#                                (delegation.backend) and the model-routing
+#                                skill. Enabled 2026-12-19: the delegation
+#                                session installed it and the config rewrite
+#                                of that afternoon enabled it; the backup
+#                                restore predated the enablement, so it is
+#                                owned here now. Routes themselves stay
+#                                unconfigured -- standard delegation
+#                                routing (models.yaml) remains the active
+#                                behaviour until `hermes delegation config`.
 #
 # Enabling is not installing. See README.md for the pinned revisions.
 plugins:
@@ -64,3 +84,4 @@ plugins:
     - hermes-talk
     - hermes-whatsapp-voice
     - hermes-mobile-app-connector
+    - advanced-delegation
