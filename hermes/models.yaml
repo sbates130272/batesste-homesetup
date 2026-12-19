@@ -42,7 +42,10 @@ model:
   # twice llama.cpp ROCm on the same GGUF. Those are the vendor's DevLab
   # numbers, not measured here -- the September figures this comment
   # used to cite were for Qwen3.6 and that model is no longer on strix.
-  default: Qwen4-35B-A3B-Loom
+  # 2026-12-19: default moved from the base quant to UD-Q4_K_XL -- the
+  # variant the gateway was serving when this line was set. Same
+  # loom-serve backend, 39.2 GB resident, already on strix.
+  default: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
   # A named entry under providers:, by its bare key. base_url, api_key
   # and context_length are deliberately absent from this block and
   # apply-model-config.py deletes them if they reappear: `hermes model`
@@ -57,7 +60,7 @@ providers:
     api: https://snoc-strix.fold-leaffish.ts.net:13305/v1
     key_env: LEMONADE_API_KEY
     transport: chat_completions
-    default_model: Qwen4-35B-A3B-Loom
+    default_model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
     # Only the models this deployment routes to. Hermes adds the rest of
     # what the server lists when it discovers them; that is its business.
     #
@@ -80,6 +83,8 @@ providers:
     # limit that remains -- see README.md.
     models:
       Qwen4-35B-A3B-Loom:
+        supports_vision: true
+      Qwen4-35B-A3B-UD-Q4_K_XL-Loom:
         supports_vision: true
       Qwen3.5-4B-MTP-GGUF:
         supports_vision: true
