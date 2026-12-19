@@ -492,7 +492,8 @@ serves everything, and one model serves every role:
 
 | Role | Model | Why |
 | --- | --- | --- |
-| Main agent, delegation, every auxiliary task | `Qwen4-35B-A3B-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
+| Main agent, every auxiliary task | `Qwen4-35B-A3B-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
+| Delegation | `MiniCPM5-15B-A2.5B-GGUF-Q4_K_M` on `snoc-gaming` (RX 9070 XT), fallback `qwen3.5-4b-FLM` on strix's NPU | MoE with 2.5B active params: fast decode, better quality than a dense 1–2B; subagents leave the iGPU entirely when gaming is online, and the NPU fallback costs no GTT when it is not |
 | Fallback, on strix and then on `snoc-gaming` | `Qwen3.5-4B-MTP-GGUF` | A different backend (llama.cpp), loaded only when the main model has failed |
 | Speech-to-text | `Whisper-Large-v3-Turbo` on strix | Needs ffmpeg there; see [Voice notes](#voice-notes-and-why-they-needed-ffmpeg-on-another-machine) |
 | Text-to-speech | `kokoro-v1` on strix | CPU-side there |

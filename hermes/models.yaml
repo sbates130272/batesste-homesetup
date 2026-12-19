@@ -144,12 +144,19 @@ fallback_providers:
   - provider: snoc-gaming
     model: Qwen3.5-4B-MTP-GGUF
 
-# Subagents get the main model. It is resident, so it costs no memory,
-# and a second model for delegation is exactly the GTT this box does not
-# have.
+# Subagents run on snoc-gaming's RX 9070 XT (gfx1201) when it is online;
+# the fallback to snoc-strix's NPU (XDNA 2) FLM backend means delegation
+# costs no GTT on strix and leaves the iGPU free for the main model's
+# context when gaming is down. Capped at 6: stress testing showed 10
+# concurrent children roughly double per-task latency (single decode
+# queue, ~8 KV slots) with no extra completed work.
 delegation:
-  provider: snoc-strix
-  model: Qwen4-35B-A3B-Loom
+  provider: snoc-gaming
+  model: MiniCPM5-15B-A2.5B-GGUF-Q4_K_M
+  fallback_providers:
+    - provider: snoc-strix
+      model: qwen3.5-4b-FLM
+  max_concurrent_children: 6
 
 # Both keys name a profile, and a name that no longer exists fails soft
 # in two different ways: orchestrator_profile silently falls back to the
