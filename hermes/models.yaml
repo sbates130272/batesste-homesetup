@@ -235,11 +235,35 @@ agent:
 # so each one that exists has to be held to the same model, or it names
 # another and spends GTT the main model needs.
 #
-# There are none: the five created in June 2026 were never used and were
-# deleted on 2026-09-15, leaving `default` as the only agent.
+# The fleet, declared 2026-12-20: three named profiles beside the main
+# agent. The main agent is NOT listed -- its routing is the model: block
+# above, and `default` is a reserved name `hermes profile create`
+# refuses. The helpers run the 4B (their roles are in README.md); coder
+# routes to snoc-gaming with strix as its fallback because that host is
+# powered off much of the time -- the chain, not the host, is the
+# promise.
 #
-# The machinery is kept because it is what stops a new profile from
-# silently becoming a second resident model. apply-model-config.py reads
-# this key, applies it to each named profile, and strips it before
-# writing the main config; an empty map is a no-op.
-profile_overrides: {}
+# Entry shape: model, provider, and optionally fallback {provider,
+# model} -- written to the profile's top-level fallback_providers.
+# supports_vision follows the models table under the profile's own
+# provider. Non-routing per-profile settings live in
+# profiles/<name>/overlay.yaml; routing changes go here and nowhere
+# else.
+#
+# apply-model-config.py reads this key, applies it to each named
+# profile, and strips it before writing the main config; an empty map is
+# a no-op. The profile skeletons themselves are provisioned by
+# `hermes profile create`; deploy.sh --profile[-all] drives both.
+profile_overrides:
+  coder:
+    model: Qwen3.5-4B-MTP-GGUF
+    provider: snoc-gaming
+    fallback:
+      provider: snoc-strix
+      model: Qwen3.5-4B-MTP-GGUF
+  homelab:
+    model: Qwen3.5-4B-MTP-GGUF
+    provider: snoc-strix
+  life:
+    model: Qwen3.5-4B-MTP-GGUF
+    provider: snoc-strix

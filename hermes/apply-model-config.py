@@ -29,11 +29,18 @@ it is a list, and deep_merge replaces lists.
 own default plugins to it on update, so gateway.yaml names only the ones
 this deployment needs and they are appended if missing.
 
+Profiles: `profile_overrides` in models.yaml routes each named profile and
+is stripped before the main config is written; `profiles/<name>/overlay.yaml`
+beside this file holds everything else a profile needs. Both are merged into
+~/.hermes/profiles/<name>/config.yaml -- a profile that was never provisioned
+(`hermes profile create`) is skipped, not created here.
+
 Usage:
     ./apply-model-config.py [--dry-run] [--config PATH] [--models PATH]
                             [--mcp PATH] [--computer-use PATH]
                             [--approvals PATH] [--voice PATH]
-                            [--gateway PATH]
+                            [--gateway PATH] [--profile NAME]
+                            [--profile-overlays PATH]
 """
 
 import argparse
@@ -83,6 +90,7 @@ PROFILE_SHARED_KEYS = ("providers", "agent")
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_CONFIG = pathlib.Path.home() / ".hermes" / "config.yaml"
 DEFAULT_PROFILES = pathlib.Path.home() / ".hermes" / "profiles"
+DEFAULT_PROFILE_OVERLAYS = HERE / "profiles"
 DEFAULT_MODELS = HERE / "models.yaml"
 DEFAULT_MCP = HERE / "mcp.yaml"
 DEFAULT_COMPUTER_USE = HERE / "computer-use.yaml"
@@ -111,6 +119,21 @@ def strip_anchor_helpers(node):
         for item in node:
             strip_anchor_helpers(item)
     return node
+
+
+def normalize_profile_override(spec, default_provider):
+    """One profile_overrides entry -> (model, provider, fallback).
+
+    The dict form (``{model, provider, fallback}``) is what models.yaml
+    writes; the legacy bare string (a model id, provider taken from the
+    main agent's route) is still accepted.
+    """
+    if isinstance(spec, str):
+        return spec, default_provider, None
+    spec = spec or {}
+    return (str(spec.get("model") or ""),
+            str(spec.get("provider") or default_provider),
+            spec.get("fallback") or None)
 
 
 def print_diff(before, after, label):
@@ -223,13 +246,26 @@ def main():
     parser.add_argument("--gateway", type=pathlib.Path, default=DEFAULT_GATEWAY,
                         help="Webapp listener, bridge port and required plugins; "
                              "skipped if the file is absent")
+    parser.add_argument("--profile", action="append", default=None, metavar="NAME",
+                        help="limit the profile loop to NAME; repeatable. Default: "
+                             "every profile named in profile_overrides")
+    parser.add_argument("--profile-overlays", type=pathlib.Path, default=DEFAULT_PROFILE_OVERLAYS,
+                        help="directory of <name>/overlay.yaml profile settings; a profile "
+                             "without one gets the shared keys only")
     args = parser.parse_args()
 
     if not args.config.exists():
         sys.exit(f"no Hermes config at {args.config} -- is Hermes installed?")
 
     desired = strip_anchor_helpers(yaml.safe_load(args.models.read_text()) or {})
+    # Stripped before the main config is written: it routes profiles, and
+    # the main config has no such key.
     profile_overrides = desired.pop("profile_overrides", {}) or {}
+
+    only_profiles = set(args.profile or ())
+    unknown = sorted(only_profiles - set(profile_overrides))
+    if unknown:
+        sys.exit(f"--profile: not declared in profile_overrides: {', '.join(unknown)}")
 
     # Profiles never get this: PROFILE_SHARED_KEYS decides what is pushed
     # down, and an MCP server started once per profile is a second process
@@ -262,22 +298,50 @@ def main():
     changed = apply_to(args.config, desired, "config.yaml", args.dry_run,
                        replace_keys=("mcp_servers",))
 
-    for name, model in profile_overrides.items():
+    main_provider = (desired.get("model") or {}).get("provider", "snoc-strix")
+    for name, spec in profile_overrides.items():
+        if only_profiles and name not in only_profiles:
+            continue
+        if name == "default":
+            # The main agent IS the default profile: its routing is the
+            # model block applied to config.yaml above, and the name is
+            # reserved -- `hermes profile create default` refuses it. A
+            # profiles/default/ directory would never be read.
+            print("profiles/default: the main agent -- routed by the model block above")
+            continue
+        model, provider, fallback = normalize_profile_override(spec, main_provider)
         path = args.profiles / name / "config.yaml"
         if not path.exists():
-            print(f"profiles/{name}: no config.yaml -- skipped")
+            # Provisioning the skeleton is `hermes profile create`'s job
+            # (SOUL.md, skills, identity); this script only re-asserts
+            # config into profiles that exist. deploy.sh --profile[-all]
+            # drives both, in order.
+            print(f"profiles/{name}: no config.yaml -- skipped "
+                  f"(provision with: hermes profile create {name})")
             continue
         overlay = {k: copy.deepcopy(desired[k]) for k in PROFILE_SHARED_KEYS if k in desired}
+        # The repo's overlay.yaml for this profile: everything routing
+        # does not already decide. Merged BEFORE the model block below,
+        # so an overlay can never reroute a profile -- that decision
+        # stays in models.yaml, where one review sees every model choice.
+        overlay_path = args.profile_overlays / name / "overlay.yaml"
+        if overlay_path.exists():
+            deep_merge(overlay, yaml.safe_load(overlay_path.read_text()) or {})
         # supports_vision follows the model the profile actually uses, not
         # the main agent's: claiming vision on a text-only model makes
-        # Hermes send image_url parts the endpoint will reject.
-        provider = desired.get("model", {}).get("provider", "snoc-strix")
+        # Hermes send image_url parts the endpoint will reject. The lookup
+        # is under the profile's OWN provider -- the coder bot routes to
+        # snoc-gaming, whose models table is a different one.
         served = ((desired.get("providers") or {}).get(provider) or {}).get("models") or {}
         overlay["model"] = {
             "default": model,
             "provider": provider,
             "supports_vision": bool((served.get(model) or {}).get("supports_vision")),
         }
+        # A profile's fallback is the same top-level key the main config
+        # uses, written whole: deep_merge replaces lists.
+        if fallback:
+            overlay["fallback_providers"] = [fallback]
         changed |= apply_to(path, overlay, f"profiles/{name}/config.yaml", args.dry_run)
 
     if args.dry_run:

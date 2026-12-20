@@ -69,6 +69,91 @@ backups=$(find "$T/backups/config" -name 'config.yaml.deploy.*' | wc -l)
 [ -z "$(find "$T" -maxdepth 1 -name 'config.yaml.bak*')" ] \
     && ok "no backup beside the config" || fail "no backup beside the config"
 
+echo "== profile fleet"
+# The fleet in models.yaml is coder/homelab/life (`default` is the
+# reserved main agent, routed by the model block). A plain apply skips
+# profiles that were never provisioned; a provisioned one comes out
+# routed to its OWN model and provider -- not the main agent's -- with
+# its fallback and the shared keys pushed down. The repo's own overlays
+# are comment-only, so the tests point at a private overlay directory.
+mkdir -p "$T/overlays" "$T/profiles/coder" "$T/profiles/life"
+printf 'model:\n  default: SomeOtherModel\n  provider: custom\n' > "$T/profiles/coder/config.yaml"
+printf 'model:\n  default: SomeOtherModel\n  provider: custom\n' > "$T/profiles/life/config.yaml"
+
+fleet_apply() { "$HERMES/apply-model-config.py" --config "$T/config.yaml" \
+    --profiles "$T/profiles" --profile-overlays "$T/overlays" "$@"; }
+
+fleet_apply > "$T/f1.out"
+expect "unprovisioned profiles are skipped" 'profiles/homelab: no config\.yaml' "$T/f1.out"
+expect "a provisioned profile is applied"   'profiles/coder/config\.yaml \(merged\)' "$T/f1.out"
+
+python3 - "$T/profiles" <<'PY' > "$T/fassert.out" 2>&1 || true
+import sys, yaml
+from pathlib import Path
+profiles = Path(sys.argv[1])
+coder = yaml.safe_load((profiles / "coder" / "config.yaml").read_text())
+life = yaml.safe_load((profiles / "life" / "config.yaml").read_text())
+checks = {
+    "coder routes to its own model and provider":
+        coder["model"]["default"] == "Qwen3.5-4B-MTP-GGUF"
+        and coder["model"]["provider"] == "snoc-gaming"
+        and coder["model"]["supports_vision"] is True,
+    "coder carries its own fallback":
+        coder.get("fallback_providers")
+        == [{"provider": "snoc-strix", "model": "Qwen3.5-4B-MTP-GGUF"}],
+    "life routes through snoc-strix, no fallback of its own":
+        life["model"]["provider"] == "snoc-strix"
+        and "fallback_providers" not in life,
+    "shared keys pushed down":
+        "snoc-strix" in coder.get("providers", {})
+        and coder.get("agent", {}).get("minimum_context_length") == 32768,
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/fassert.out"
+grep -q '^FAIL\|Traceback' "$T/fassert.out" && FAILED=1
+[ -s "$T/fassert.out" ] || fail "fleet assertions ran"
+
+# The filter limits the loop to one profile. The overlay has the last
+# word on everything but routing: a model named in it loses to
+# models.yaml, so an overlay can never silently reroute a profile.
+mkdir -p "$T/overlays/life"
+printf 'agent:\n  minimum_context_length: 65536\nmodel:\n  default: EVIL-MODEL\n' \
+    > "$T/overlays/life/overlay.yaml"
+fleet_apply --profile life > "$T/f2.out"
+expect "the filter applies one profile" 'profiles/life/config\.yaml \(merged\)' "$T/f2.out"
+if grep -q 'profiles/coder/config.yaml (merged)' "$T/f2.out"; then
+    fail "the filter leaves other profiles alone"
+else
+    ok "the filter leaves other profiles alone"
+fi
+
+python3 - "$T/profiles" <<'PY' > "$T/fassert2.out" 2>&1 || true
+import sys, yaml
+from pathlib import Path
+profiles = Path(sys.argv[1])
+life = yaml.safe_load((profiles / "life" / "config.yaml").read_text())
+coder = yaml.safe_load((profiles / "coder" / "config.yaml").read_text())
+checks = {
+    "overlay wins over the shared keys":
+        life["agent"]["minimum_context_length"] == 65536,
+    "overlay cannot reroute a profile":
+        life["model"]["default"] == "Qwen3.5-4B-MTP-GGUF"
+        and life["model"]["provider"] == "snoc-strix",
+    "a filtered-out profile is untouched":
+        coder["agent"]["minimum_context_length"] == 32768,
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/fassert2.out"
+grep -q '^FAIL\|Traceback' "$T/fassert2.out" && FAILED=1
+[ -s "$T/fassert2.out" ] || fail "fleet overlay assertions ran"
+
+fleet_apply --profile life > "$T/f3.out"
+expect "second apply of one profile is a no-op" 'profiles/life/config\.yaml already matches' "$T/f3.out"
+
 echo "== sync-secrets.sh"
 cp "$HERE/dotfiles.fixture" "$T/dotfiles"
 cp "$HERE/agent-env.fixture" "$T/agent"

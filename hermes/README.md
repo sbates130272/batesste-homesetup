@@ -1025,3 +1025,78 @@ sudo systemctl disable --now hermes.service
 It should not be re-enabled while the user units are in place; `Linger=yes`
 already covers starting Hermes at boot. `service_health.sh` now fails on
 a high restart count so that this shape of problem is visible.
+
+## Bot Fleet Architecture
+
+This repository declares a Hermes bot fleet: the **default** agent plus three
+named profiles — **coder**, **homelab**, and **life**. The main agent is the
+root `~/.hermes` installation (the `default` profile is a reserved name, so
+it is never a directory under `profiles/`); the others are isolated profiles
+under `~/.hermes/profiles/<name>/`, each with its own sessions, memory, cron
+and skills.
+
+### Bot Roles
+
+| Bot | Model | Provider | Role |
+|-----|-------|----------|------|
+| **default** | `Qwen4-35B-A3B-Loom` | `snoc-strix` | Main oversight, complex debugging, architecture decisions, escalation point |
+| **coder** | `Qwen3.5-4B-MTP-GGUF` | `snoc-gaming` | Fast iteration, boilerplate generation, CI fixes (RX 9070 XT); falls back to `snoc-strix` when the gaming PC is off |
+| **homelab** | `Qwen3.5-4B-MTP-GGUF` | `snoc-strix` | Health monitoring, Docker management, Grafana/Prometheus dashboards |
+| **life** | `Qwen3.5-4B-MTP-GGUF` | `snoc-strix` | Finance (`Firefly III`), Apple Calendar, family scheduling, weather queries |
+
+### Where the settings live
+
+Routing is declared once, in this repository:
+
+- `models.yaml` — `profile_overrides` routes each named profile (model,
+  provider, optional fallback); the `model:` block routes the main agent.
+  `apply-model-config.py` strips `profile_overrides` before writing the main
+  config, so one review sees every model decision in the fleet.
+- `profiles/<name>/overlay.yaml` — everything else a profile needs. Merged
+  under the routing block, so an overlay can never reroute a profile.
+
+`~/.hermes/profiles/<name>/config.yaml` is generated from those two and is
+never edited in place; the next apply rewrites it. `SOUL.md`, `skills/`,
+`sessions/` and the wrapper script are provisioned by `hermes profile create`
+and are not this repository's to own.
+
+### Deployment
+
+```bash
+# Provision (hermes profile create) and configure every fleet profile
+./hermes/deploy.sh --profile-all
+
+# The same for one profile; an undeclared name is refused
+./hermes/deploy.sh --profile coder
+
+# Ordinary deploy: re-asserts the main config and any profiles that exist,
+# and skips the ones that were never provisioned
+./hermes/deploy.sh
+```
+
+A profile no overlay names is exactly how a second resident model appears,
+which is why provisioning refuses undeclared names and `apply-model-config.py`
+skips profiles that have no `config.yaml`.
+
+### CLI
+
+```bash
+coder chat                        # the wrapper hermes profile create installs
+hermes -p coder chat              # or through the main CLI
+hermes -p coder chat -q 'Reply: OK'   # quick model check
+```
+
+### Model Constraints
+
+- `minimum_context_length: 32768` is pushed into every profile from the
+  shared `agent:` block, so a profile can never settle below the floor the
+  cross-host fallback needs.
+- `supports_vision` follows each profile's own model and provider: claiming
+  vision on a text-only model makes Hermes send image parts the endpoint
+  rejects. The lookup is under the profile's own provider — the coder bot
+  routes to `snoc-gaming`, whose models table is a different one.
+- The main agent keeps the two-entry fallback chain (`snoc-strix`, then
+  `snoc-gaming`, both on the 4B); the coder profile carries its own single
+  fallback to `snoc-strix`, because its primary host is the one that is often
+  powered off. Image generation (`Flux-2-Klein-4B`) is a separate Lemonade
+  slot, not a profile concern.

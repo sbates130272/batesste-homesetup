@@ -1,0 +1,6 @@
+# Profile-specific overlay for the life admin bot.
+# Handles personal queries via WhatsApp/Telegram, fires daily briefings,
+# manages Firefly III balances and Apple Calendar events.
+#
+# Routing lives in ../models.yaml profile_overrides; this file is for
+# everything else the profile needs, and nothing else needs.

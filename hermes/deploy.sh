@@ -29,6 +29,7 @@ UNITS=(hermes-gateway)
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
+                        [--profile NAME | --profile-all]
 
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
@@ -41,6 +42,12 @@ Options:
                 and no environment check. Use when the dotfiles git-crypt
                 is locked and the existing key still works.
   --no-restart  Leave the units running the old config.
+  --profile NAME
+                Provision one bot-fleet profile -- \`hermes profile create\`
+                for the skeleton, then this repo's routing on top. NAME must
+                be declared in models.yaml profile_overrides.
+  --profile-all
+                The same for every profile profile_overrides declares.
   -h, --help    Show this help message.
 EOF
     exit 0
@@ -49,12 +56,18 @@ EOF
 DRY_RUN=false
 SKIP_KEY=false
 RESTART=true
+PROFILE_NAME=""
+PROFILE_ALL=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)    DRY_RUN=true;  shift ;;
-        --skip-key)   SKIP_KEY=true; shift ;;
-        --no-restart) RESTART=false; shift ;;
+        --skip-key)   SKIP_KEY=true;  shift ;;
+        --no-restart) RESTART=false;  shift ;;
+        --profile)
+            [[ $# -ge 2 ]] || { echo "Error: --profile needs a name" >&2; exit 1; }
+            PROFILE_NAME="$2"; shift 2 ;;
+        --profile-all) PROFILE_ALL=true; shift ;;
         -h|--help)    usage ;;
         *) echo "Error: unknown option '$1'" >&2; usage ;;
     esac
@@ -97,11 +110,61 @@ else
     "${SCRIPT_DIR}/check-env.sh" | sed 's/^/    /' || ENV_OK=false
 fi
 
+# Bot fleet: the profiles models.yaml profile_overrides declares.
+# `hermes profile create` provisions the skeleton (SOUL.md, skills,
+# identity, a wrapper script); apply-model-config.py below asserts this
+# repo's routing onto it. A plain deploy touches only profiles that
+# already exist -- provisioning is opt-in, and an undeclared name is
+# refused: an unrouted profile is how a second resident model appears.
+fleet_names() {
+    python3 - "${SCRIPT_DIR}/models.yaml" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as f:
+    doc = yaml.safe_load(f) or {}
+for name in doc.get("profile_overrides") or {}:
+    if name != "default":  # reserved: the main agent, routed by the model block
+        print(name)
+PY
+}
+
+profile_declared() {
+    python3 - "${SCRIPT_DIR}/models.yaml" "$1" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as f:
+    doc = yaml.safe_load(f) or {}
+sys.exit(0 if sys.argv[2] in (doc.get("profile_overrides") or {}) else 1)
+PY
+}
+
+if [[ -n "$PROFILE_NAME" || "$PROFILE_ALL" == true ]]; then
+    if $PROFILE_ALL; then
+        mapfile -t fleet < <(fleet_names)
+    else
+        profile_declared "$PROFILE_NAME" || {
+            echo "Error: '$PROFILE_NAME' is not declared in models.yaml profile_overrides." >&2
+            echo "       Declare it there first -- routing is not optional." >&2
+            exit 1
+        }
+        fleet=("$PROFILE_NAME")
+    fi
+    echo "==> Ensuring the fleet profiles exist: ${fleet[*]}"
+    for name in ${fleet[@]+"${fleet[@]}"}; do
+        if [[ -f "${HERMES_HOME}/profiles/${name}/config.yaml" ]]; then
+            echo "    ${name} (already provisioned)"
+            continue
+        fi
+        echo "    ${name}: hermes profile create"
+        run "${HERMES_BIN}" profile create "$name"
+    done
+fi
+
 echo "==> Applying the config overlays..."
+APPLY_ARGS=()
+[[ -z "$PROFILE_NAME" ]] || APPLY_ARGS+=(--profile "$PROFILE_NAME")
 if $DRY_RUN; then
-    "${SCRIPT_DIR}/apply-model-config.py" --dry-run | sed 's/^/    /'
+    "${SCRIPT_DIR}/apply-model-config.py" --dry-run ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"} | sed 's/^/    /'
 else
-    "${SCRIPT_DIR}/apply-model-config.py" | sed 's/^/    /'
+    "${SCRIPT_DIR}/apply-model-config.py" ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"} | sed 's/^/    /'
 fi
 
 # The agent calls these by absolute path from cron jobs and from chat, so

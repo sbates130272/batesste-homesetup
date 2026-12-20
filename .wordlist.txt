@@ -444,3 +444,7 @@ lemond
 backends
 ffmpeg
 transcodes
+NPU
+iGPU
+params
+strix's

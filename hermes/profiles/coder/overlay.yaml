@@ -1,0 +1,9 @@
+# Profile-specific overlay for the coder bot.
+# Qwen3.5-4B-MTP-GGUF on snoc-gaming (gfx1201). Quick iterations, CI fixes,
+# boilerplate generation.
+#
+# Routing (model, provider, and the fallback to snoc-strix) lives in
+# ../models.yaml profile_overrides -- not here. This file is for
+# everything else the profile needs, and nothing else needs: an overlay
+# that names a model is ignored by design, so one review of models.yaml
+# always sees every model decision in the fleet.

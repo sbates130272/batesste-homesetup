@@ -1,0 +1,6 @@
+# Profile-specific overlay for the homelab bot.
+# Runs infrastructure monitoring and routine maintenance tasks.
+#
+# Escalates to the main agent (default) for complex infrastructure
+# issues. Routing lives in ../models.yaml profile_overrides; this file
+# is for everything else the profile needs, and nothing else needs.
