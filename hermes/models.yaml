@@ -202,18 +202,21 @@ auxiliary:
   # 0.23.6 makes no auxiliary call for any of them and ignores the
   # blocks, so they are gone rather than left to look meaningful.
 
-# Image generation, on strix's SD-Turbo through Hermes' `openai` image
-# provider. Until 2026-12-07 there was no image_gen block at all: the
+# Image generation, on strix's Flux-2-Klein-4B through Hermes' `openai`
+# image provider. Until 2026-12-07 there was no image_gen block at all: the
 # toolset showed as enabled and had nothing to call.
 #
 # Images are their own Lemonade slot category and sd-cpp loads on demand,
 # so this is not a second resident LLM. A model id Hermes does not
 # recognise is sent verbatim with no `quality` field, which is what
-# sd-cpp wants. Measured 2026-12-07: 512x512 in 5.1s including the load.
+# sd-cpp wants. Swapped from SD-Turbo on 2026-12-20: side-by-side test
+# showed SD-Turbo dropped prompt elements (missing sign, gibberish text)
+# while Flux-2-Klein-4B rendered composition and legible text.
+# Measured 2026-12-20: 1024x1024 in ~22s including the model load.
 image_gen:
   provider: openai
   openai:
-    model: SD-Turbo
+    model: Flux-2-Klein-4B
     base_url: https://snoc-strix.fold-leaffish.ts.net:13305/v1
     key_env: LEMONADE_API_KEY
 
