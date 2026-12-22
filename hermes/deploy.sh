@@ -52,7 +52,7 @@ Options:
                 The same for every profile profile_overrides declares.
   -h, --help    Show this help message.
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 DRY_RUN=false
@@ -71,7 +71,7 @@ while [[ $# -gt 0 ]]; do
             PROFILE_NAME="$2"; shift 2 ;;
         --profile-all) PROFILE_ALL=true; shift ;;
         -h|--help)    usage ;;
-        *) echo "Error: unknown option '$1'" >&2; usage ;;
+        *) echo "Error: unknown option '$1'" >&2; usage 2 >&2 ;;
     esac
 done
 
