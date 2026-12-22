@@ -28,7 +28,9 @@ Everything is found again by name, so a second run updates what the first
 made and does not make another. The tool names are this script's own: the
 hermes-talk phone setup has a hermes_result of its own, which this must
 never take over. Settings made on the workflow in the Dograh UI (its
-model, its voice) are kept; only the two this needs are set.
+model, its voice) are kept; the four this needs are set on every run:
+the longest call, no hanging up on a quiet caller, and the two that say
+how a caller's turn ends.
 
 --test-tools then has Dograh run both tools once outside any call, with a
 made-up call id: the request goes from Dograh's container to the bridge
@@ -61,8 +63,6 @@ UI = "https://dograh.fold-leaffish.ts.net:3010"
 SHORT = "https://dograh.fold-leaffish.ts.net/"
 LANDING = Path.home() / ".local" / "share" / "batesste-dograh" / "voice-line" / "index.html"
 WORKFLOW_NAME = "snoc-hermes-voice-agent"
-# What this script called the workflow at first: found and renamed in place.
-FORMER_WORKFLOW_NAMES = ("hermes-voice-test",)
 CREDENTIAL_NAME = "hermes-voice-bridge"
 # Under the 180 s Dograh allows a tool call, over the bridge's own 150 s wait.
 TOOL_TIMEOUT_MS = 165000
@@ -346,8 +346,6 @@ def main():
     active = [w for w in rows(dograh.request("GET", "/api/v1/workflow/fetch"), "workflows")
               if w.get("status") != "archived"]
     named = [w for w in active if w.get("name") == args.name]
-    if not named and args.name == WORKFLOW_NAME:
-        named = [w for w in active if w.get("name") in FORMER_WORKFLOW_NAMES]
     if len(named) > 1:
         sys.exit(f"workflow {args.name}: Dograh has {len(named)} by that name "
                  f"(ids {', '.join(str(w.get('id')) for w in named)}); archive all but "
@@ -368,15 +366,13 @@ def main():
                               {"name": args.name, "workflow_definition": definition})
         workflow_id = made["id"]
         print(f"workflow {args.name}: created as {workflow_id}")
-    was = named[0].get("name") if named else args.name
     dograh.request("PUT", f"/api/v1/workflow/{workflow_id}",
                    {"name": args.name, "workflow_definition": definition,
                     "workflow_configurations": configurations})
     dograh.request("POST", f"/api/v1/workflow/{workflow_id}/publish",
                    {"version_name": "voice line to Hermes",
                     "change_description": "One node: pass the caller's words to the bridge."})
-    print(f"workflow {args.name}: published as {workflow_id}"
-          + (f" (was {was})" if was != args.name else ""))
+    print(f"workflow {args.name}: published as {workflow_id}")
 
     page = f"{UI}/workflow/{workflow_id}"
     served = False

@@ -352,7 +352,9 @@ key. That script also writes the one page behind the short address,
 which another small unit hands out. A browser that is not on the
 tailnet and reaches the stack through SSH forwards needs one more
 forward, `-L 3478:127.0.0.1:3478`, for a call's audio: a relay in the
-stack takes it over TCP there. The two phone units are installed
+stack takes it over TCP there. Such a browser opens the agent's own
+page, `https://dograh.fold-leaffish.ts.net:3010/workflow/2`: the short
+address is on port 443, which those forwards do not carry. The two phone units are installed
 only once the plugin's secrets are entered and
 `hermes talk phone setup` has switched Phone mode on.
 

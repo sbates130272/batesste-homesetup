@@ -378,6 +378,12 @@ elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
     VOICE_STATE="ready"
     VOICE_CHANGED=false
     run mkdir -p "${VOICE_LIB}" "${UNIT_DIR}"
+    # A restart an earlier run held back: the files were installed then, so
+    # nothing below would see a change now.
+    if [[ -e "${VOICE_LIB}/.restart-pending" ]]; then
+        echo "    a restart is still owed from an earlier run"
+        VOICE_CHANGED=true
+    fi
     if [[ -f "${VOICE_LIB}/${VOICE_SCRIPT}" ]] && cmp -s "${VOICE_SCRIPT}" "${VOICE_LIB}/${VOICE_SCRIPT}"; then
         echo "    ${VOICE_SCRIPT} (unchanged)"
     else
@@ -407,12 +413,17 @@ elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
             | python3 -c 'import json, sys; print(json.load(sys.stdin).get("in_flight", 0))' 2>/dev/null || echo 0)"
         if [[ "${in_flight}" != "0" ]]; then
             echo "    NOT restarted: ${in_flight} question(s) with Hermes right now."
-            echo "    The new bridge is installed and not yet running; run this again"
+            echo "    The bridge that is running is the previous one; run this again"
             echo "    when the call is over."
+            run touch "${VOICE_LIB}/.restart-pending"
             VOICE_STATE="restart pending"
         else
             run systemctl --user restart "${VOICE_UNIT}"
+            run rm -f "${VOICE_LIB}/.restart-pending"
         fi
+    else
+        # Not running, so what starts below is the new one.
+        run rm -f "${VOICE_LIB}/.restart-pending"
     fi
     run systemctl --user enable --now "${VOICE_UNIT}"
     # The short address. Only once the page exists: the provisioning
