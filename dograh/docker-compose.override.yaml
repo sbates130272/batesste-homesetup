@@ -1,0 +1,126 @@
+# Local hardening overrides for the Dograh stack on snoc-beelink.
+#
+# docker-compose.yaml is the vendor file, kept as upstream ships it so it
+# can be refreshed without losing anything; every local decision lives
+# here. Docker Compose auto-loads this override. Deploy with ./deploy.sh.
+#
+# The one exception: the two lines of the vendor file that carry
+# upstream's PostHog project key end in "# pre-commit: ignore". That key
+# is public by design (it is in upstream's repository, and it identifies
+# their telemetry project, which this override turns off), but it is 43
+# random-looking characters and the secret scanner that runs before
+# every commit would refuse the file. A refresh has to put the two marks
+# back.
+#
+# Goals: run with no sudo, and bind nothing to a LAN address. postgres and
+# redis are docker-internal; the three browser-facing ports (ui/api/minio)
+# bind to 127.0.0.1 only, and `tailscale serve` carries them into the
+# tailnet over HTTPS under the stack's own Tailscale service, svc:dograh
+# (deploy.sh asserts the three entries):
+#
+#   https://dograh.fold-leaffish.ts.net:3010    UI
+#   https://dograh.fold-leaffish.ts.net:8000    API
+#   https://dograh.fold-leaffish.ts.net:19000   MinIO
+#
+# Its own name, not the node's, since 2026-12-21. amd-laptop cannot join
+# the tailnet; it reaches the stack through SSH forwards with this name
+# in its hosts file, and it must not point snoc-beelink's name at
+# loopback, because that name also carries the Funnel on 443. The same
+# three ports are still served under snoc-beelink.fold-leaffish.ts.net
+# for now; nothing in this folder creates or removes those entries.
+#
+# HTTPS is load-bearing, not just tidy: browser voice calls need
+# getUserMedia, which browsers only allow in a secure context -- https://
+# or http://localhost. Plain http on the Tailscale IP would load the UI
+# but leave the mic dead.
+#
+# Why MinIO still has a published (loopback) port:
+#   Recording/transcript playback fetches presigned MinIO URLs directly from
+#   the browser (MINIO_PUBLIC_ENDPOINT); the UI has no object-storage proxy.
+#   The vendor's remote nginx profile can keep MinIO fully internal because
+#   it proxies /voice-audio/ — the local stack ships no such proxy. Fully
+#   internal MinIO would mean recordings/transcripts 404 in the UI.
+#
+# No Cloudflare tunnel needed: it exists only for inbound telephony webhooks
+# from the internet. CLOUDFLARED_METRICS_URL is blanked below so the API
+# skips its quick-tunnel URL lookup (our backend endpoint is non-public).
+#
+# If browser calls connect but carry no audio (iceConnectionState: failed),
+# TURN may be needed: that requires dograh's scripts/ + deploy/ bundle and
+# the "local-turn" profile (see docs.dograh.com Option 1). coturn's ports
+# (3478/5349 tcp+udp, 49152-49200 udp) are currently free on this box.
+#
+# Note: !override is a Compose-spec merge tag (not standard YAML) — editors'
+# YAML linters flag it, but `docker compose config` accepts it. Verify with:
+#   docker compose config --format json | python3 -m json.tool | grep -A2 ports
+
+services:
+  postgres:
+    # Nothing on the host needs 5432; the api reaches it over app-network.
+    # (Vendor file publishes 0.0.0.0:5432 — dropped here.)
+    ports: !override []
+    restart: unless-stopped
+
+  redis:
+    # Internal only. (Vendor file publishes 0.0.0.0:6379 — dropped here.)
+    ports: !override []
+    restart: unless-stopped
+
+  minio:
+    # Vendor file hardcodes container_name: minio; the rest of the stack uses
+    # the default <project>-<service>-1 naming, so align it here. Service-DNS
+    # references (api's MINIO_ENDPOINT=minio:9000) are unaffected.
+    # lemond (lemonade server) already holds 0.0.0.0:9000, so MinIO moves to
+    # 19000/19001 — loopback only. The browser needs 19000 for presigned
+    # recording/transcript URLs (via the SSH tunnel when off-box).
+    container_name: dograh-minio-1
+    ports: !override
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    restart: unless-stopped
+
+  api:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Browser-facing addresses: the svc:dograh serve origins. The stack
+      # is reached from any tailnet device over HTTPS (tailscale serve,
+      # service ports 3010/8000/19000 -> 127.0.0.1), and HTTPS gives the
+      # browser the secure context getUserMedia needs. The API reports
+      # BACKEND_API_ENDPOINT at /api/v1/health and the UI reads it at
+      # runtime, so these three are the single lever for where the
+      # browser sends api/minio traffic -- whichever name the page itself
+      # was loaded from. A page opened on the old snoc-beelink name still
+      # works: it is told to call the API here, and the API allows any
+      # origin in its default (oss) mode.
+      #
+      # A browser that is not on the tailnet has to resolve this name
+      # itself; amd-laptop does, with a hosts entry and SSH forwards. To
+      # go back to tunnel-only access, set the three to
+      # http://localhost:8000 / :19000 / :3010 and re-run deploy.sh.
+      # SERVER_IP (raw Tailscale IP) still lets the API classify this as a
+      # Tailscale/private deployment for ICE candidate filtering, and
+      # PUBLIC_HOST feeds the TURN_HOST derivation if coturn is enabled
+      # later (see api/constants.py).
+      BACKEND_API_ENDPOINT: "https://dograh.fold-leaffish.ts.net:8000"
+      MINIO_PUBLIC_ENDPOINT: "https://dograh.fold-leaffish.ts.net:19000"
+      UI_APP_URL: "https://dograh.fold-leaffish.ts.net:3010"
+      PUBLIC_HOST: "100.118.22.104"
+      SERVER_IP: "100.118.22.104"
+      # BACKEND_API_ENDPOINT is non-public, so the API would otherwise try
+      # to resolve a Cloudflare quick-tunnel URL from
+      # CLOUDFLARED_METRICS_URL (default http://cloudflared:2000/metrics)
+      # when building webhook/embed links. We deliberately run no tunnel,
+      # so empty it to skip that lookup (see api/constants.py).
+      CLOUDFLARED_METRICS_URL: ""
+      # Outbound telemetry (PostHog) off — homelab default; flip to true to
+      # match vendor behaviour.
+      ENABLE_TELEMETRY: "false"
+    restart: unless-stopped
+
+  ui:
+    ports: !override
+      - "127.0.0.1:3010:3010"
+    environment:
+      ENABLE_TELEMETRY: "false"
+    restart: unless-stopped

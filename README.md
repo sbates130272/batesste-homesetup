@@ -314,6 +314,22 @@ rotation runbook, and the two historical fixes — the dashboard port
 collision and the duplicate system unit that had restarted 140,989
 times.
 
+# Dograh
+
+The [dograh](./dograh) folder runs [Dograh][ref-dograh], a self-hosted
+voice-agent platform, as a Docker Compose stack on the home server. It
+is there for one job: the phone mode of the Hermes Talk plugin, which
+continues a Hermes conversation over a call.
+
+The vendor's compose file is kept verbatim and every local decision is
+in an override beside it. The database and cache are not published at
+all; the three ports a browser needs bind to loopback and reach the
+tailnet through `tailscale serve`, which is also what gives the browser
+the HTTPS origin a microphone requires. `deploy.sh` re-asserts the
+stack, those serve entries and the plugin's endpoint settings, and
+finishes by checking the path a browser actually takes. The two phone
+units are installed only once the plugin's secrets have been entered.
+
 # Firefly III
 
 I use [Firefly III][ref-firefly] for personal finance tracking. I have
@@ -388,4 +404,5 @@ link to the server via the instructions in main repo.
 [ref-alloy]: https://grafana.com/docs/alloy/latest/
 [ref-tailscale]: https://tailscale.com/
 [ref-harbor]: https://goharbor.io/
+[ref-dograh]: https://docs.dograh.com/
 [ref-zot]: https://zotregistry.dev/

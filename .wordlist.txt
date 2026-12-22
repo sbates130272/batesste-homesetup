@@ -82,6 +82,8 @@ DKMS
 DNS
 Docker's
 Dockerfile
+Dograh
+dograh
 dotfiles
 dpkg
 Dpkg

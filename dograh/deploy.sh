@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Deploy the version-controlled Dograh voice-agent stack on snoc-beelink and
+# wire the hermes-talk Phone mode to it.
+#
+# Same philosophy as ../hermes/deploy.sh: this does not manage the Docker
+# install or the Hermes install. It re-asserts the decisions that live in
+# this repo on top of whatever is already there:
+#
+#   1. the compose stack -- the vendor docker-compose.yaml plus
+#      docker-compose.override.yaml, which keeps postgres/redis internal and
+#      every published port on 127.0.0.1 (MinIO on 19000/19001 because
+#      lemond holds 9000 on this box);
+#   2. the three tailscale serve entries of the stack's own Tailscale
+#      service, svc:dograh (dograh.fold-leaffish.ts.net :3010 ui, :8000
+#      api, :19000 minio), that carry those loopback ports into the
+#      tailnet over HTTPS
+#      -- the addresses the override tells the browser to use;
+#   3. the Phone-mode endpoint settings the hermes-talk plugin reads
+#      (hermes config set only -- config.yaml is never hand-edited and the
+#      gateway is never restarted);
+#   4. two user-level systemd units: the Phone bridge (the plugin hardcodes
+#      a loopback bind) and a socat forward exposing it to the dograh-api
+#      container on docker0 (172.17.0.1, host-only; verified reachable from
+#      containers on 2026-12-21).
+#
+# 1 and 2 are the web endpoint: a browser on the tailnet talks to a Dograh
+# agent, and nothing below is needed for that -- no Dograh API key, no
+# carrier. 3 and 4 are Phone mode, where Hermes places a call through
+# Dograh. The units in 4 are installed only once `hermes talk phone setup`
+# has switched Phone mode on: until then the bridge exits at once ("Phone
+# mode is off"), and a unit installed early would restart every five
+# seconds for as long as it took to find a phone number.
+#
+# Everything is idempotent. Safe to re-run after `hermes update`, a vendor
+# compose refresh, or a key rotation. Secrets are never written here:
+# DOGRAH_API_KEY and DOGRAH_BRIDGE_TOKEN are entered once with
+# `hermes plugins config hermes-talk`.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_BIN="${HERMES_HOME}/hermes-agent/.hermes/bin/hermes"
+[[ -x "${HERMES_BIN}" ]] || HERMES_BIN="$(command -v hermes || true)"
+UNIT_DIR="${HOME}/.config/systemd/user"
+UNITS=(batesste-dograh-phone-bridge.service batesste-dograh-phone-forward.service)
+# Compose defaults to the placeholder registry "dograhai"; the real images
+# live under ghcr.io/dograh-hq.
+export REGISTRY="${REGISTRY:-ghcr.io/dograh-hq}"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--dry-run] [--pull] [--skip-hermes] [-h]
+
+Deploy the Dograh stack from this repo, assert its tailscale serve
+entries, and wire hermes-talk Phone mode to it. Idempotent; run it after a hermes update or a vendor compose refresh.
+
+Options:
+  --dry-run     Show what would change without writing anything.
+  --pull        docker compose pull first (updates :latest images). Off by
+                default so a deploy never swaps a working stack unexpectedly.
+  --skip-hermes Deploy the stack only; skip all hermes-touching phases.
+  -h, --help    Show this help message.
+EOF
+    exit 0
+}
+
+DRY_RUN=false
+PULL=false
+SKIP_HERMES=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)     DRY_RUN=true;     shift ;;
+        --pull)        PULL=true;        shift ;;
+        --skip-hermes) SKIP_HERMES=true; shift ;;
+        -h|--help)     usage ;;
+        *) echo "Error: unknown option '$1'" >&2; usage ;;
+    esac
+done
+
+run() {
+    if $DRY_RUN; then echo "[dry-run] $*"; else "$@"; fi
+}
+
+# `hermes plugins list --json` parsed with python: a `grep -q` pipe under
+# pipefail dies on SIGPIPE once hermes has printed its 1300-line table,
+# which reads as "plugin missing" when it is plainly enabled.
+hermes_plugin_state() {
+    "${HERMES_BIN}" plugins list --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    for p in json.load(sys.stdin):
+        if p.get("name") == "hermes-talk":
+            print(p.get("status", ""))
+            break
+except Exception:
+    pass
+'
+}
+
+cd "${SCRIPT_DIR}"
+
+# ---------------------------------------------------------------- preflight
+echo "==> Preflight"
+command -v docker >/dev/null || { echo "Error: docker not found." >&2; exit 1; }
+docker compose version >/dev/null 2>&1 || { echo "Error: docker compose v2 not found." >&2; exit 1; }
+echo "    docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?'), compose ok"
+
+TS_IP="$(tailscale ip -4 2>/dev/null || true)"
+OVERRIDE_IP="$(grep -oE 'SERVER_IP: "[0-9.]+"' docker-compose.override.yaml | grep -oE '[0-9.]+' | head -1 || true)"
+if [[ -n "${TS_IP}" && -n "${OVERRIDE_IP}" && "${TS_IP}" != "${OVERRIDE_IP}" ]]; then
+    echo "    WARNING: tailscale is ${TS_IP} but the override advertises ${OVERRIDE_IP}."
+    echo "             Update SERVER_IP/PUBLIC_HOST in docker-compose.override.yaml."
+else
+    echo "    tailnet address ${TS_IP:-unknown} matches the override (${OVERRIDE_IP:-unset})"
+fi
+
+STACK_RUNNING="$(docker compose ps --format '{{.State}}' 2>/dev/null | grep -c '^running' || true)"
+for p in 3010 8000 19000 19001; do
+    if ss -tln "sport = :${p}" 2>/dev/null | grep -q LISTEN; then
+        if [[ "${STACK_RUNNING}" -ge 4 ]]; then
+            echo "    port ${p}: held by the running dograh stack"
+        else
+            echo "    Error: port ${p} is busy and the dograh stack is not running:" >&2
+            ss -tlnp "sport = :${p}" 2>/dev/null | sed 's/^/        /' >&2 || true
+            exit 1
+        fi
+    else
+        echo "    port ${p}: free"
+    fi
+done
+
+# ------------------------------------------------------------------- .env
+echo "==> Dograh .env"
+if [[ -f .env ]]; then
+    echo "    .env exists -- left untouched (secrets are never rewritten)"
+else
+    echo "    generating .env with fresh secrets..."
+    gen_secret() {
+        openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+    }
+    if $DRY_RUN; then
+        echo "[dry-run] write .env (mode 0600) with generated secrets"
+    else
+        (
+            umask 077
+            cat > .env <<EOF
+# Generated by dograh/deploy.sh -- secrets, never commit (gitignored).
+OSS_JWT_SECRET=$(gen_secret)
+POSTGRES_PASSWORD=$(gen_secret)
+REDIS_PASSWORD=$(gen_secret)
+MINIO_ROOT_USER=dograh
+MINIO_ROOT_PASSWORD=$(gen_secret)
+ENABLE_SIGNUP=true
+EOF
+        )
+    fi
+fi
+
+# ------------------------------------------------------------------- stack
+echo "==> Dograh stack (registry ${REGISTRY})"
+if $PULL; then
+    run docker compose pull
+else
+    echo "    using locally cached images (pass --pull to update)"
+fi
+run docker compose up -d --wait
+
+# --------------------------------------------------------- tailscale serve
+# The override advertises three origins to the browser
+# (BACKEND_API_ENDPOINT, MINIO_PUBLIC_ENDPOINT, UI_APP_URL), all on the
+# stack's own Tailscale service, svc:dograh (dograh.fold-leaffish.ts.net).
+# Without the serve entries behind them the UI loads from nowhere, and
+# they are host state a rebuild would not recreate. The same ports served
+# under the node's own name are left exactly as found: not created, not
+# removed.
+echo "==> Tailscale serve entries (svc:dograh)"
+SERVE_OK=true
+svc_dograh="$(tailscale serve get-config --service=svc:dograh 2>/dev/null || true)"
+for p in 3010 8000 19000; do
+    if grep -q "\"tcp:${p}\": \"http://127.0.0.1:${p}\"" <<<"${svc_dograh}"; then
+        echo "    :${p} (present)"
+        continue
+    fi
+    echo "    :${p}: creating"
+    # --bg is the default when --service is set.
+    if ! run tailscale serve --service=svc:dograh --https="${p}" "http://127.0.0.1:${p}"; then
+        echo "    :${p}: FAILED -- the service resource may not exist in this"
+        echo "    tailnet, or this node is not approved to host it. Create a"
+        echo "    service named 'dograh' in the Tailscale admin console"
+        echo "    (Services), approve this node, then re-run this deploy."
+        SERVE_OK=false
+    fi
+done
+
+# ------------------------------------------------------- hermes phone wiring
+PHONE_STATE="skipped"
+if $SKIP_HERMES; then
+    echo "==> Hermes Phone wiring: skipped (--skip-hermes)"
+elif [[ -z "${HERMES_BIN}" ]]; then
+    echo "==> Hermes Phone wiring: skipped (no hermes binary found)"
+elif [[ "$(hermes_plugin_state)" != "enabled" ]]; then
+    echo "==> Hermes Phone wiring: skipped (hermes-talk plugin not enabled;"
+    echo "    install it with: hermes plugins install TheSmokeDev/hermes-talk --enable)"
+else
+    echo "==> Hermes Phone wiring"
+    # Non-secret endpoint settings. The plugin reads these; secrets stay in
+    # the Hermes secret store and are never touched by this script.
+    # Written only when different: every `config set` rewrites
+    # ~/.hermes/config.yaml, and a deploy that changes nothing should
+    # leave that file alone.
+    set_phone_setting() {  # set_phone_setting <key> <value> <what it is>
+        local key="plugins.entries.hermes-talk.settings.$1" current
+        current="$("${HERMES_BIN}" config get "${key}" 2>/dev/null || true)"
+        if [[ "${current}" == "$2" ]]; then
+            echo "    $1=$2 (unchanged; $3)"
+        else
+            run "${HERMES_BIN}" config set "${key}" "$2"
+            echo "    $1=$2 ($3)"
+        fi
+    }
+    set_phone_setting phone_base_url "http://127.0.0.1:8000" \
+        "hermes gateway -> dograh api, same host"
+    set_phone_setting phone_bridge_public_url "http://172.17.0.1:8787" \
+        "dograh-api container -> bridge via docker0"
+
+    phone_setting() {
+        "${HERMES_BIN}" config get "plugins.entries.hermes-talk.settings.$1" 2>/dev/null || true
+    }
+    if ! grep -qE '^DOGRAH_API_KEY=.+' "${HERMES_HOME}/.env" 2>/dev/null \
+       || ! grep -qE '^DOGRAH_BRIDGE_TOKEN=.+' "${HERMES_HOME}/.env" 2>/dev/null; then
+        PHONE_STATE="no secrets"
+        echo "    Phone units not installed: DOGRAH_API_KEY / DOGRAH_BRIDGE_TOKEN not entered."
+    elif [[ "$(phone_setting phone_enabled)" != "true" \
+            || "$(phone_setting phone_bridge_enabled)" != "true" ]]; then
+        # Both are written by a completed `hermes talk phone setup`, and
+        # the bridge will not start without them.
+        PHONE_STATE="not set up"
+        echo "    Phone units not installed: Phone mode has not been set up"
+        echo "    (hermes talk phone setup); the bridge would exit at once."
+    else
+        PHONE_STATE="ready"
+        CHANGED=false
+        run mkdir -p "${UNIT_DIR}"
+        for u in "${UNITS[@]}"; do
+            if [[ -f "${UNIT_DIR}/${u}" ]] && cmp -s "systemd/${u}" "${UNIT_DIR}/${u}"; then
+                echo "    ${u} (unchanged)"
+                continue
+            fi
+            echo "    ${u}"
+            CHANGED=true
+            run install -m 0644 "systemd/${u}" "${UNIT_DIR}/${u}"
+        done
+        if $CHANGED; then
+            run systemctl --user daemon-reload
+        fi
+        run systemctl --user enable --now "${UNITS[@]}"
+        echo "    units enabled (linger is already on)"
+    fi
+fi
+
+# ------------------------------------------------------------------ verify
+if $DRY_RUN; then
+    echo "==> Dry run complete. Nothing was written."
+    exit 0
+fi
+
+echo "==> Verifying"
+STATUS=0
+docker compose ps --format '{{.Name}} {{.State}} {{.Status}}' | sed 's/^/    /'
+
+for url in "http://127.0.0.1:8000/api/v1/health" "http://127.0.0.1:3010" "http://127.0.0.1:19000/minio/health/live"; do
+    code="$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' "${url}" 2>/dev/null)" || true
+    echo "    ${url}: HTTP ${code:-000}"
+    [[ "${code}" == "200" ]] || { [[ "${url}" == *"3010"* && "${code}" == "307" ]] || STATUS=1; }
+done
+
+if ! $SKIP_HERMES && [[ -n "${HERMES_BIN}" ]]; then
+    echo "    hermes phone settings (read back):"
+    "${HERMES_BIN}" config get plugins.entries.hermes-talk.settings 2>/dev/null | sed 's/^/        /' || true
+fi
+
+for u in "${UNITS[@]}"; do
+    [[ -f "${UNIT_DIR}/${u}" ]] || continue
+    state="$(systemctl --user is-active "${u}" 2>/dev/null || true)"
+    echo "    ${u}: ${state}"
+    [[ "${state}" == "active" ]] || STATUS=1
+done
+
+# The loopback checks above pass with the tailnet path broken. This is
+# the path a browser actually takes, WebSocket upgrade included.
+if ! $SERVE_OK; then
+    echo "    tailscale serve: not fully asserted (see above)"
+    STATUS=1
+fi
+if ! "${SCRIPT_DIR}/verify-tailscale-access.sh" | sed 's/^/    /'; then
+    STATUS=1
+fi
+
+echo ""
+if [[ ${STATUS} -ne 0 ]]; then
+    echo "==> Deploy finished with failures. Check:"
+    echo "    docker compose logs api --tail 50"
+    echo "    journalctl --user -u batesste-dograh-phone-bridge -n 50"
+    exit 1
+fi
+
+echo "==> Done. Web voice: https://dograh.fold-leaffish.ts.net:3010 (tailnet only)"
+case "${PHONE_STATE}" in
+    ready)
+        echo "    Phone mode: bridge and forward units running."
+        ;;
+    skipped)
+        ;;
+    *)
+        echo "    Phone mode is not set up. None of it is needed for web voice. In order,"
+        echo "    all by hand (it dials real numbers and costs money):"
+        echo "      1. Dograh UI: a carrier with an owned phone number. Setup stops without"
+        echo "         one, and the carrier has to reach Dograh from the internet, which"
+        echo "         nothing here provides yet."
+        if [[ "${PHONE_STATE}" == "no secrets" ]]; then
+            echo "      2. hermes plugins config hermes-talk   # Dograh API key + bridge secret"
+            echo "         (python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+        else
+            echo "      2. (done) the two Phone secrets are entered"
+        fi
+        echo "      3. hermes talk phone setup             # interactive; switches Phone mode on"
+        echo "      4. re-run this script                  # installs the bridge and forward units"
+        echo "      5. hermes config set plugins.entries.hermes-talk.allow_gateway_injection true"
+        echo "         (owner grant -- your call), then: hermes talk phone doctor"
+        ;;
+esac
