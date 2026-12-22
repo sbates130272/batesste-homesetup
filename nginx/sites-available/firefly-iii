@@ -1,0 +1,40 @@
+# Firefly III, bare-metal since 2026-12-20 (migrated off Docker Compose;
+# see ../firefly-iii/README.md). Serves the app from /var/www/firefly-iii
+# over PHP-FPM (php8.5-fpm, sury.org) on loopback :1080.
+#
+# Two things point at this loopback port, and neither may bind it itself:
+# the LAN vhost in conf.d/lan-services.conf (10.0.0.15:1080) and the
+# Tailscale service svc:firefly (firefly.fold-leaffish.ts.net, :1080 and
+# :443). Both proxy to 127.0.0.1:1080, so this vhost must stay on
+# loopback -- binding it elsewhere would put Firefly on the LAN address
+# directly and defeat the two-audience split the nginx README describes.
+#
+# This file was hand-placed host state until 2026-12-21; it is now
+# repo-owned and listed in deploy.sh's ENABLED_SITES, so the
+# sites-enabled mirror keeps it instead of removing it.
+server {
+    listen 127.0.0.1:1080;
+    server_name _;
+    root /var/www/firefly-iii/public;
+    index index.php;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    location ~ /\. {
+        deny all;
+    }
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+    location ~ \.php$ {
+        fastcgi_pass unix:/run/php/php8.5-fpm.sock;
+        fastcgi_index index.php;
+        # Absolute, not the stock relative "fastcgi_params": a relative
+        # include resolves against the nginx prefix, so it breaks this
+        # file's own validation in deploy.sh's staging tree (which has
+        # no fastcgi_params of its own). Same file under the live prefix.
+        include /etc/nginx/fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_read_timeout 240;
+    }
+}
