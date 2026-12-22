@@ -24,8 +24,9 @@
 #      gateway is never restarted);
 #   4. two user-level systemd units: the Phone bridge (the plugin hardcodes
 #      a loopback bind) and a socat forward exposing it to the dograh-api
-#      container on docker0 (172.17.0.1, host-only; verified reachable from
-#      containers on 2026-12-21).
+#      container on docker0's address (172.17.0.1; verified reachable
+#      from containers on 2026-12-21, and the unit's own comment says what
+#      else can reach it).
 #
 # 1 and 2 are the web endpoint: a browser on the tailnet talks to a Dograh
 # agent, and nothing below is needed for that -- no Dograh API key, no
@@ -66,7 +67,7 @@ Options:
   --skip-hermes Deploy the stack only; skip all hermes-touching phases.
   -h, --help    Show this help message.
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 DRY_RUN=false
@@ -79,7 +80,7 @@ while [[ $# -gt 0 ]]; do
         --pull)        PULL=true;        shift ;;
         --skip-hermes) SKIP_HERMES=true; shift ;;
         -h|--help)     usage ;;
-        *) echo "Error: unknown option '$1'" >&2; usage ;;
+        *) echo "Error: unknown option '$1'" >&2; usage 2 >&2 ;;
     esac
 done
 
@@ -120,13 +121,21 @@ else
     echo "    tailnet address ${TS_IP:-unknown} matches the override (${OVERRIDE_IP:-unset})"
 fi
 
-STACK_RUNNING="$(docker compose ps --format '{{.State}}' 2>/dev/null | grep -c '^running' || true)"
+# A busy port is fine when a container of this stack is the one publishing
+# it -- including a stack that is only partly up, which is exactly when a
+# re-run is wanted.
+STACK_PORTS="$(docker compose ps --format '{{.Ports}}' 2>/dev/null || true)"
 for p in 3010 8000 19000 19001; do
-    if ss -tln "sport = :${p}" 2>/dev/null | grep -q LISTEN; then
-        if [[ "${STACK_RUNNING}" -ge 4 ]]; then
-            echo "    port ${p}: held by the running dograh stack"
+    # Only a listener that a bind to 127.0.0.1 would collide with counts.
+    # tailscaled listens on these same ports on the tailnet address for
+    # its serve entries whether or not the stack is up, and that is not
+    # in the way.
+    if ss -Htln "sport = :${p}" 2>/dev/null | awk '{print $4}' \
+            | grep -qE '^(127\.0\.0\.1|0\.0\.0\.0|\*):'; then
+        if grep -q "127.0.0.1:${p}->" <<<"${STACK_PORTS}"; then
+            echo "    port ${p}: held by this stack"
         else
-            echo "    Error: port ${p} is busy and the dograh stack is not running:" >&2
+            echo "    Error: port ${p} is busy and no container of this stack publishes it:" >&2
             ss -tlnp "sport = :${p}" 2>/dev/null | sed 's/^/        /' >&2 || true
             exit 1
         fi
@@ -245,7 +254,7 @@ else
         echo "    (hermes talk phone setup); the bridge would exit at once."
     else
         PHONE_STATE="ready"
-        CHANGED=false
+        CHANGED_UNITS=()
         run mkdir -p "${UNIT_DIR}"
         for u in "${UNITS[@]}"; do
             if [[ -f "${UNIT_DIR}/${u}" ]] && cmp -s "systemd/${u}" "${UNIT_DIR}/${u}"; then
@@ -253,13 +262,18 @@ else
                 continue
             fi
             echo "    ${u}"
-            CHANGED=true
+            CHANGED_UNITS+=("${u}")
             run install -m 0644 "systemd/${u}" "${UNIT_DIR}/${u}"
         done
-        if $CHANGED; then
+        if [[ ${#CHANGED_UNITS[@]} -gt 0 ]]; then
             run systemctl --user daemon-reload
         fi
         run systemctl --user enable --now "${UNITS[@]}"
+        # enable --now leaves a unit that is already running on its old
+        # definition; only a restart picks up a changed file.
+        if [[ ${#CHANGED_UNITS[@]} -gt 0 ]]; then
+            run systemctl --user restart "${CHANGED_UNITS[@]}"
+        fi
         echo "    units enabled (linger is already on)"
     fi
 fi

@@ -1,8 +1,12 @@
 # Local hardening overrides for the Dograh stack on snoc-beelink.
 #
 # docker-compose.yaml is the vendor file, kept as upstream ships it so it
-# can be refreshed without losing anything; every local decision lives
-# here. Docker Compose auto-loads this override. Deploy with ./deploy.sh.
+# can be refreshed without losing anything; the local decisions live
+# here. Docker Compose auto-loads this override. Deploy with ./deploy.sh,
+# always: one decision is not in this file. The vendor file's default
+# image registry is not where the images are pulled from, and deploy.sh
+# sets the real one (REGISTRY), so a bare `docker compose up` or `pull`
+# reaches for the wrong images.
 #
 # The one exception: the two lines of the vendor file that carry
 # upstream's PostHog project key end in "# pre-commit: ignore". That key
