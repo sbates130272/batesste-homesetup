@@ -36,11 +36,16 @@ export no_proxy="$NO_PROXY"
 
 PASS=0
 FAIL=0
+WARN=0
 RESULTS=()
 
 record() {
   local tier="$1" status="$2" detail="$3"
-  if [ "$status" = "PASS" ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); fi
+  case "$status" in
+    PASS) PASS=$((PASS + 1)) ;;
+    WARN) WARN=$((WARN + 1)) ;;
+    *)    FAIL=$((FAIL + 1)) ;;
+  esac
   RESULTS+=("[$status] $tier: $detail")
 }
 
@@ -101,38 +106,115 @@ load_api_key() {
 
 # --- Tier 1: reachability ---------------------------------------------------
 
-check_reachability() {
-  local resp http_code body missing=()
+# Maps each expected model to the endpoint that serves it, read from the
+# live config's providers table: model.default, delegation and the STT
+# model ride the primary endpoint; each fallback rides its own provider.
+# Checking every model against the primary endpoint alone flagged the
+# cross-host fallback -- a gaming model that can never be on strix -- as
+# missing on every run (seen 2026-12-21: MiniCPM5 "not served" while it
+# sat fine on snoc-gaming).
+model_endpoints() {
+  python3 - "$CONFIG_FILE" "$LEMONADE_URL" <<'PY' 2>/dev/null || true
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1])) or {}
+primary = sys.argv[2]
+providers = cfg.get("providers") or {}
 
+def api_for(name):
+    return ((providers.get(name) or {}).get("api")) or primary
+
+pairs = []
+m = cfg.get("model") or {}
+if m.get("default"):
+    pairs.append((m["default"], api_for(m.get("provider"))))
+for fb in cfg.get("fallback_providers") or []:
+    if (fb or {}).get("model"):
+        pairs.append((fb["model"], api_for(fb.get("provider"))))
+d = cfg.get("delegation") or {}
+if d.get("model"):
+    pairs.append((d["model"], api_for(d.get("provider"))))
+stt_cfg = cfg.get("stt") or {}
+stt = stt_cfg.get("openai") or {}
+if stt_cfg.get("enabled") and stt_cfg.get("provider") == "openai" and stt.get("model"):
+    # STT rides the primary Lemonade host via STT_OPENAI_BASE_URL.
+    pairs.append((stt["model"], primary))
+seen = set()
+for model, url in pairs:
+    if (model, url) not in seen:
+        seen.add((model, url))
+        print(f"{model}\t{url}")
+PY
+}
+
+# Fetch one endpoint's model list into OUT_FILE. Sets ENDPOINT_CODE;
+# must be called directly, never in a command substitution -- the first
+# cut of this function set the global from inside $(...), where the
+# assignment died with the subshell and every check read HTTP ?.
+fetch_models() {
+  local url="$1" out="$2" resp http_code
   resp=$(curl -sk -w "\n%{http_code}" \
     --connect-timeout "$CURL_TIMEOUT" --max-time "$CURL_TIMEOUT" \
     -H "Authorization: Bearer $LEMONADE_API_KEY" \
-    "$LEMONADE_URL/models" 2>&1) || true
+    "${url%/}/models" 2>&1) || true
   http_code=$(echo "$resp" | tail -n1)
-  body=$(echo "$resp" | sed '$d')
+  echo "$resp" | sed '$d' > "$out"
+  ENDPOINT_CODE="$http_code"
+  return 0
+}
 
-  if [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
-    # Naming the fix here because this is the failure that took the agent
-    # down for twelve days: the key rotated and ~/.hermes/.env kept a copy.
-    record "Reachability" "FAIL" \
-      "/v1/models returned HTTP $http_code -- run hermes/sync-secrets.sh"
+check_reachability() {
+  local pairs model url code missing=() body_files=()
+  local -A served=()   # url -> body file, fetched once per endpoint
+  pairs=$(model_endpoints)
+  if [ -z "$pairs" ]; then
+    record "Reachability" "FAIL" "no model/provider pairs resolved from $CONFIG_FILE"
     return
   fi
-  if [ "$http_code" != "200" ]; then
-    record "Reachability" "FAIL" "/v1/models returned HTTP $http_code (expected 200)"
-    return
-  fi
-
-  for model in "${EXPECTED_MODELS[@]}"; do
-    echo "$body" | jq -e --arg m "$model" \
-      '[.data[]?.id] | index($m) != null' >/dev/null 2>&1 || missing+=("$model")
-  done
+  while IFS=$'\t' read -r model url; do
+    [ -n "$model" ] || continue
+    if [ -z "${served[$url]:-}" ]; then
+      local body_file
+      body_file=$(mktemp)
+      body_files+=("$body_file")
+      fetch_models "$url" "$body_file"
+      code="${ENDPOINT_CODE:-?}"
+      served[$url]="$body_file"
+      # Primary-endpoint problems stay hard failures: 401/403 is the
+      # September key-rotation outage, named here because that is the
+      # fix; anything else means the server Hermes depends on is not
+      # answering at all.
+      if [ "$url" = "$LEMONADE_URL" ]; then
+        if [ "$code" = "401" ] || [ "$code" = "403" ]; then
+          record "Reachability" "FAIL" \
+            "/v1/models returned HTTP $code -- run hermes/sync-secrets.sh"
+          rm -f "${body_files[@]}"
+          return
+        fi
+        if [ "$code" != "200" ]; then
+          record "Reachability" "FAIL" "/v1/models returned HTTP $code (expected 200)"
+          rm -f "${body_files[@]}"
+          return
+        fi
+      # A non-primary host that is not answering is the designed state:
+      # snoc-gaming is a gaming PC, off much of the time, and the
+      # fallback chain exists precisely to absorb that. Not a failure.
+      elif [ "$code" != "200" ]; then
+        record "Reachability" "WARN" \
+          "$model on $url not checked: HTTP $code (a powered-off fallback host is normal; the chain absorbs it)"
+        continue
+      fi
+    fi
+    jq -e --arg m "$model" \
+      '[.data[]?.id] | index($m) != null' < "${served[$url]}" >/dev/null 2>&1 \
+      || missing+=("$model")
+  done <<<"$pairs"
+  rm -f "${body_files[@]}"
 
   if [ ${#missing[@]} -gt 0 ]; then
     record "Reachability" "FAIL" "HTTP 200 but not served: ${missing[*]}"
   else
     record "Reachability" "PASS" \
-      "HTTP 200, all ${#EXPECTED_MODELS[@]} configured model(s) served"
+      "HTTP 200, all ${#EXPECTED_MODELS[@]} configured model(s) served on their own endpoint"
   fi
 }
 
@@ -263,7 +345,9 @@ check_resources
 echo "=== Lemonade Health Check ==="
 [ ${#EXPECTED_MODELS[@]} -gt 0 ] && echo "  models from $CONFIG_FILE: ${EXPECTED_MODELS[*]}"
 for r in "${RESULTS[@]}"; do echo "  $r"; done
-echo "=== Summary: $PASS passed, $FAIL failed ==="
+summary="$PASS passed, $FAIL failed"
+[ "$WARN" -gt 0 ] && summary="$summary, $WARN warned"
+echo "=== Summary: $summary ==="
 
 [ "$FAIL" -gt 0 ] && exit 1
 exit 0
