@@ -42,7 +42,12 @@ model:
   # twice llama.cpp ROCm on the same GGUF. Those are the vendor's DevLab
   # numbers, not measured here -- the September figures this comment
   # used to cite were for Qwen3.6 and that model is no longer on strix.
-  default: Qwen4-35B-A3B-Loom
+  #
+  # The UD-Q4_K_XL quantization became the default 2026-12-21: the
+  # plain Qwen4-35B-A3B-Loom entry left strix's registry and the deploy
+  # health check failed on a model nothing serves until the routing
+  # followed. Same family, same loom-serve backend, same memory budget.
+  default: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
   # A named entry under providers:, by its bare key. base_url, api_key
   # and context_length are deliberately absent from this block and
   # apply-model-config.py deletes them if they reappear: `hermes model`
@@ -57,7 +62,7 @@ providers:
     api: https://snoc-strix.fold-leaffish.ts.net:13305/v1
     key_env: LEMONADE_API_KEY
     transport: chat_completions
-    default_model: Qwen4-35B-A3B-Loom
+    default_model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
     # Only the models this deployment routes to. Hermes adds the rest of
     # what the server lists when it discovers them; that is its business.
     #
@@ -70,7 +75,7 @@ providers:
     #
     # A cap can be put back per model, and this is where it goes:
     #
-    #     Qwen4-35B-A3B-Loom:
+    #     Qwen4-35B-A3B-UD-Q4_K_XL-Loom:
     #       context_length: 262144
     #
     # It outranks both the endpoint probe and context_length_cache.yaml.
@@ -79,9 +84,11 @@ providers:
     # 524k tokens. Loom's own --memory_bytes budget on strix is the
     # limit that remains -- see README.md.
     models:
-      Qwen4-35B-A3B-Loom:
+      Qwen4-35B-A3B-UD-Q4_K_XL-Loom:
         supports_vision: true
-      Qwen3.5-4B-MTP-GGUF:
+      # The fallback 4B: flm recipe -- a third backend, sharing nothing
+      # with loom or llama.cpp -- vision + tool-calling, 131072 of context.
+      qwen3.5-4b-FLM:
         supports_vision: true
 
   # snoc-gaming. Same key today (Prometheus points both scrape jobs at
@@ -94,12 +101,30 @@ providers:
     api: https://snoc-gaming.fold-leaffish.ts.net:13305/v1
     key_env: LEMONADE_API_KEY
     transport: chat_completions
-    default_model: Qwen3.5-4B-MTP-GGUF
+    default_model: MiniCPM5-15B-A2.5B-GGUF-Q4_K_M
     models:
-      Qwen3.5-4B-MTP-GGUF:
+      # No supports_vision: MiniCPM5 serves no vision label, and claiming
+      # one would make the coder bot send image parts the endpoint rejects.
+      MiniCPM5-15B-A2.5B-GGUF-Q4_K_M: {}
+
+  # amd-laptop: the swapped-in replacement laptop (10.0.0.249,
+  # APCAN-CG6421S1P; the old machine was 10.0.0.107). No tailnet name
+  # resolves from the beelink, so the LAN address is written out
+  # wherever it is used -- the prometheus commit that followed the
+  # 2026-12-10 swap did the same. It serves the same 35B UD
+  # quantization as strix, on loom, with the full 1,048,576 window
+  # (verified 2026-12-21), which is what makes it a same-model
+  # fallback rather than a smaller-model one.
+  amd-laptop:
+    api: http://10.0.0.249:13306/v1
+    key_env: LEMONADE_API_KEY
+    transport: chat_completions
+    default_model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
+    models:
+      Qwen4-35B-A3B-UD-Q4_K_XL-Loom:
         supports_vision: true
 
-  # Timeouts live here and not on the two entries above, because of how
+  # Timeouts live here and not on the entries above, because of how
   # Hermes looks them up: every named endpoint resolves to the runtime
   # provider id `custom`, and timeouts are read from providers.<runtime
   # id>. A timeout written under snoc-strix is silently never consulted.
@@ -109,30 +134,49 @@ providers:
     request_timeout_seconds: 600
     stale_timeout_seconds: 600
     models:
-      # The 4B is only ever reached as a fallback -- a turn has already
-      # failed once and the user is waiting -- and one of its two homes
-      # is a machine that is often powered off. This is the ceiling on
-      # how long a dead host can stall that turn. Per-model because
-      # per-host is not expressible (see above), and it works out the
-      # same: nothing else calls the 4B.
-      Qwen3.5-4B-MTP-GGUF:
+      # The cross-host fallback is only ever reached -- a turn has already
+      # failed once and the user is waiting -- and its home is a machine
+      # that is often powered off. This is the ceiling on how long a dead
+      # host can stall that turn. Per-model because per-host is not
+      # expressible (see above). FLM needs no cap: it lives on strix, so
+      # when it is unreachable the host is down and the connection fails
+      # fast rather than stalling.
+      #
+      # UD-Q4_K_XL deliberately has no cap here: the key is global per
+      # model name, and the same model is the main agent's on strix,
+      # where a 180s ceiling would kill long turns. The cost is that a
+      # sleeping amd-laptop can stall a fallback turn up to
+      # request_timeout_seconds before the chain moves on.
+      MiniCPM5-15B-A2.5B-GGUF-Q4_K_M:
         timeout_seconds: 180
         stale_timeout_seconds: 180
 
-# Two fallbacks, in this order, because there are two different failures
-# to cover and one entry cannot cover both.
+# Three fallbacks, in this order, because there are three different
+# failures to cover and one entry cannot cover all of them.
 #
 #   1. same host, different backend -- covers loom-serve itself failing
 #      (a crash, a bad package update, a watchdog reset loop) while
-#      strix is healthy. The 4B runs on llama.cpp, so it shares nothing
-#      with the thing that just broke. It is not resident; it loads on
-#      demand, into the memory the dead loom-serve gave back.
+#      strix is healthy. FLM runs on the flm recipe, so it shares no
+#      backend with the thing that just broke. It is not resident; it
+#      loads on demand, into the memory the dead loom-serve gave back.
 #
-#   2. different host -- covers losing strix entirely.
+#   2. same model, different host -- covers losing strix entirely while
+#      keeping the full 35B. amd-laptop serves the same UD-Q4_K_XL
+#      quantization on loom with the full window (added 2026-12-21):
+#      a strix outage now degrades to a smaller model only if the
+#      laptop is also down. It is a laptop, though -- if it sleeps
+#      mid-outage the turn waits out the request timeout before (3) is
+#      reached, and that wait cannot be capped per host (see
+#      providers.custom).
+#
+#   3. different host, smaller model -- the last resort. MiniCPM5-15B on
+#      the gaming PC: llamacpp, 65536 of context -- above the
+#      agent.minimum_context_length floor -- and tool-calling. The most
+#      intermittent host in the fleet, which is why it sits last.
 #
 # Ordering matters. If strix is down, (1) fails fast against a dead host
-# and (2) is reached; if strix is up and only loom failed, (2) is never
-# consulted and gaming's being powered off costs nothing.
+# and (2) is reached; if strix is up and only loom failed, (2) and (3)
+# are never consulted and the other hosts' being off costs nothing.
 #
 # Absent, there is no implicit chain: Hermes refuses to guess another
 # provider. The 2026-12-05 rewrite dropped this key, and the daily
@@ -140,16 +184,18 @@ providers:
 # unavailable" when either entry would have answered it.
 fallback_providers:
   - provider: snoc-strix
-    model: Qwen3.5-4B-MTP-GGUF
+    model: qwen3.5-4b-FLM
+  - provider: amd-laptop
+    model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
   - provider: snoc-gaming
-    model: Qwen3.5-4B-MTP-GGUF
+    model: MiniCPM5-15B-A2.5B-GGUF-Q4_K_M
 
 # Subagents get the main model. It is resident, so it costs no memory,
 # and a second model for delegation is exactly the GTT this box does not
 # have.
 delegation:
   provider: snoc-strix
-  model: Qwen4-35B-A3B-Loom
+  model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
 
 # Both keys name a profile, and a name that no longer exists fails soft
 # in two different ways: orchestrator_profile silently falls back to the
@@ -164,11 +210,11 @@ kanban:
 # Every side-call goes to the main model: `provider: auto` with an empty
 # model is how Hermes spells that.
 #
-# Until December 2026 these all named Qwen3.5-4B-MTP as a second
-# resident model, for its TTFT (172ms against the 35B's 257ms). That
-# trade has reversed. A resident 4B is ~5 GiB of GTT on a box whose
-# failure mode is running out of GTT, and the first thing it would
-# evict is headroom for the main model's context. One model, one queue.
+# Until December 2026 these all named a second resident 4B, for its TTFT
+# (172ms against the 35B's 257ms). That trade has reversed. A resident
+# 4B is ~5 GiB of GTT on a box whose failure mode is running out of GTT,
+# and the first thing it would evict is headroom for the main model's
+# context. One model, one queue.
 #
 # What this costs: a title or an approval now queues behind a
 # main-model turn instead of running beside it. If that shows up as
@@ -238,9 +284,10 @@ agent:
 # The fleet, declared 2026-12-20: three named profiles beside the main
 # agent. The main agent is NOT listed -- its routing is the model: block
 # above, and `default` is a reserved name `hermes profile create`
-# refuses. The helpers run the 4B (their roles are in README.md); coder
-# routes to snoc-gaming with strix as its fallback because that host is
-# powered off much of the time -- the chain, not the host, is the
+# refuses. homelab and life run the 4B FLM on strix (their roles are in
+# README.md); coder runs MiniCPM5-15B on snoc-gaming -- the fast model
+# gfx1201 actually serves -- with strix as its fallback because that host
+# is powered off much of the time: the chain, not the host, is the
 # promise.
 #
 # Entry shape: model, provider, and optionally fallback {provider,
@@ -256,14 +303,14 @@ agent:
 # `hermes profile create`; deploy.sh --profile[-all] drives both.
 profile_overrides:
   coder:
-    model: Qwen3.5-4B-MTP-GGUF
+    model: MiniCPM5-15B-A2.5B-GGUF-Q4_K_M
     provider: snoc-gaming
     fallback:
       provider: snoc-strix
-      model: Qwen3.5-4B-MTP-GGUF
+      model: qwen3.5-4b-FLM
   homelab:
-    model: Qwen3.5-4B-MTP-GGUF
+    model: qwen3.5-4b-FLM
     provider: snoc-strix
   life:
-    model: Qwen3.5-4B-MTP-GGUF
+    model: qwen3.5-4b-FLM
     provider: snoc-strix

@@ -45,7 +45,14 @@ c = yaml.safe_load(open(sys.argv[1]))
 checks = {
     "model routed to the named provider": c["model"].get("provider") == "snoc-strix"
         and "base_url" not in c["model"] and "api_key" not in c["model"],
-    "fallback chain restored": len(c.get("fallback_providers") or []) == 2,
+    "fallback chain restored": [
+        (e.get("provider"), e.get("model"))
+        for e in (c.get("fallback_providers") or [])
+    ] == [
+        ("snoc-strix", "qwen3.5-4b-FLM"),
+        ("amd-laptop", "Qwen4-35B-A3B-UD-Q4_K_XL-Loom"),
+        ("snoc-gaming", "MiniCPM5-15B-A2.5B-GGUF-Q4_K_M"),
+    ],
     "stale mcp server removed": "stale-npx" not in c["mcp_servers"] and "github" in c["mcp_servers"],
     "legacy custom_providers removed": "custom_providers" not in c,
     "dead keys removed": "hooks[0]" not in c["skills"] and "whatsapp" not in c["display"]
@@ -95,12 +102,12 @@ coder = yaml.safe_load((profiles / "coder" / "config.yaml").read_text())
 life = yaml.safe_load((profiles / "life" / "config.yaml").read_text())
 checks = {
     "coder routes to its own model and provider":
-        coder["model"]["default"] == "Qwen3.5-4B-MTP-GGUF"
+        coder["model"]["default"] == "MiniCPM5-15B-A2.5B-GGUF-Q4_K_M"
         and coder["model"]["provider"] == "snoc-gaming"
-        and coder["model"]["supports_vision"] is True,
+        and coder["model"]["supports_vision"] is False,
     "coder carries its own fallback":
         coder.get("fallback_providers")
-        == [{"provider": "snoc-strix", "model": "Qwen3.5-4B-MTP-GGUF"}],
+        == [{"provider": "snoc-strix", "model": "qwen3.5-4b-FLM"}],
     "life routes through snoc-strix, no fallback of its own":
         life["model"]["provider"] == "snoc-strix"
         and "fallback_providers" not in life,
@@ -139,7 +146,7 @@ checks = {
     "overlay wins over the shared keys":
         life["agent"]["minimum_context_length"] == 65536,
     "overlay cannot reroute a profile":
-        life["model"]["default"] == "Qwen3.5-4B-MTP-GGUF"
+        life["model"]["default"] == "qwen3.5-4b-FLM"
         and life["model"]["provider"] == "snoc-strix",
     "a filtered-out profile is untouched":
         coder["agent"]["minimum_context_length"] == 32768,

@@ -1,5 +1,5 @@
 # Profile-specific overlay for the coder bot.
-# Qwen3.5-4B-MTP-GGUF on snoc-gaming (gfx1201). Quick iterations, CI fixes,
+# MiniCPM5-15B-A2.5B on snoc-gaming (gfx1201). Quick iterations, CI fixes,
 # boilerplate generation.
 #
 # Routing (model, provider, and the fallback to snoc-strix) lives in

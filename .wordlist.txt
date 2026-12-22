@@ -102,6 +102,8 @@ exporter
 exporters
 FHSA
 filesystem
+FLM
+flm
 fpm
 GDDR
 geomap
@@ -207,6 +209,7 @@ md
 mDNS
 MemAvailable
 MiB
+MiniCPM
 mistyped
 MoE
 mountpoint
@@ -367,6 +370,7 @@ TTLs
 TTS
 TUI
 TXT
+UD
 UI
 UID
 uid

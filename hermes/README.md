@@ -492,8 +492,8 @@ serves everything, and one model serves every role:
 
 | Role | Model | Why |
 | --- | --- | --- |
-| Main agent, delegation, every auxiliary task | `Qwen4-35B-A3B-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
-| Fallback, on strix and then on `snoc-gaming` | `Qwen3.5-4B-MTP-GGUF` | A different backend (llama.cpp), loaded only when the main model has failed |
+| Main agent, delegation, every auxiliary task | `Qwen4-35B-A3B-UD-Q4_K_XL-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
+| Fallback, on strix, then `amd-laptop`, then `snoc-gaming` | `qwen3.5-4b-FLM`, then `Qwen4-35B-A3B-UD-Q4_K_XL-Loom`, then `MiniCPM5-15B-A2.5B-GGUF-Q4_K_M` | Different backends (flm, loom, llama.cpp), loaded only when the main model has failed; amd-laptop keeps the full 35B when strix is down |
 | Speech-to-text | `Whisper-Large-v3-Turbo` on strix | Needs ffmpeg there; see [Voice notes](#voice-notes-and-why-they-needed-ffmpeg-on-another-machine) |
 | Text-to-speech | `kokoro-v1` on strix | CPU-side there |
 | Image generation | `SD-Turbo` on strix | Its own slot category, loaded on demand |
@@ -504,6 +504,11 @@ on the same weights. Those are the vendor's numbers; nothing has been
 benchmarked here since September, and the models in that table
 (`Qwen3.6-35B-A3B-MTP-GGUF`, the 30B coder, `gpt-oss-20b`) are no longer
 on the server.
+
+Since 2026-12-21 the default is the `UD-Q4_K_XL` quantization of the same
+35B: the plain `Qwen4-35B-A3B-Loom` entry left strix's registry, and the
+deploy health check failed on a model nothing serves until `models.yaml`
+followed. Same family, same backend, same memory budget.
 
 ### The constraint was GTT
 
@@ -562,11 +567,22 @@ take the side-calls back for its faster first token; not revisited.
 
 ### Fallbacks
 
-Two, in order: the 4B on strix, then the 4B on `snoc-gaming`. The first
-covers `loom-serve` failing while strix is healthy, and shares no backend
-with it. The second covers losing strix. Gaming is someone's PC, off much
-of the time, with 15.2 GB under WSL2; it cannot load the 35B and holds
-nothing but that second fallback.
+Three, in order: the 4B FLM on strix, the same 35B UD quantization on
+`amd-laptop`, then MiniCPM5-15B on `snoc-gaming`. The first covers
+`loom-serve` failing while strix is healthy, and shares no backend with
+it. The second covers losing strix while keeping the full model: the
+laptop serves the same UD weights on loom with the full 1M window
+(added 2026-12-21; it has no tailnet name that resolves from the
+beelink, so the LAN address is written out, as the prometheus
+config does). The third is the last resort: gaming is someone's PC,
+off much of the time, with 15.2 GB under WSL2; it cannot load the 35B
+and holds nothing but that fallback.
+
+One asymmetry to know: the per-model timeout caps live under
+`providers.custom` and are global per model name, so the laptop's copy
+of the 35B cannot carry a shorter cap without capping the main
+model's turns too. A sleeping laptop therefore stalls a fallback turn
+up to `request_timeout_seconds` before the chain moves on.
 
 With `fallback_providers` absent there is no implicit chain, and the
 daily Homelan check failed outright on 2026-12-07 for exactly that
@@ -1039,10 +1055,10 @@ and skills.
 
 | Bot | Model | Provider | Role |
 |-----|-------|----------|------|
-| **default** | `Qwen4-35B-A3B-Loom` | `snoc-strix` | Main oversight, complex debugging, architecture decisions, escalation point |
-| **coder** | `Qwen3.5-4B-MTP-GGUF` | `snoc-gaming` | Fast iteration, boilerplate generation, CI fixes (RX 9070 XT); falls back to `snoc-strix` when the gaming PC is off |
-| **homelab** | `Qwen3.5-4B-MTP-GGUF` | `snoc-strix` | Health monitoring, Docker management, Grafana/Prometheus dashboards |
-| **life** | `Qwen3.5-4B-MTP-GGUF` | `snoc-strix` | Finance (`Firefly III`), Apple Calendar, family scheduling, weather queries |
+| **default** | `Qwen4-35B-A3B-UD-Q4_K_XL-Loom` | `snoc-strix` | Main oversight, complex debugging, architecture decisions, escalation point |
+| **coder** | `MiniCPM5-15B-A2.5B-GGUF-Q4_K_M` | `snoc-gaming` | Fast iteration, boilerplate generation, CI fixes (RX 9070 XT); falls back to `snoc-strix` when the gaming PC is off |
+| **homelab** | `qwen3.5-4b-FLM` | `snoc-strix` | Health monitoring, Docker management, Grafana/Prometheus dashboards |
+| **life** | `qwen3.5-4b-FLM` | `snoc-strix` | Finance (`Firefly III`), Apple Calendar, family scheduling, weather queries |
 
 ### Where the settings live
 
@@ -1095,8 +1111,8 @@ hermes -p coder chat -q 'Reply: OK'   # quick model check
   vision on a text-only model makes Hermes send image parts the endpoint
   rejects. The lookup is under the profile's own provider — the coder bot
   routes to `snoc-gaming`, whose models table is a different one.
-- The main agent keeps the two-entry fallback chain (`snoc-strix`, then
-  `snoc-gaming`, both on the 4B); the coder profile carries its own single
-  fallback to `snoc-strix`, because its primary host is the one that is often
-  powered off. Image generation (`Flux-2-Klein-4B`) is a separate Lemonade
-  slot, not a profile concern.
+- The main agent keeps the three-entry fallback chain (the strix 4B, then
+  amd-laptop's copy of the 35B, then the gaming 15B); the coder profile
+  carries its own single fallback to `snoc-strix`, because its primary
+  host is the one that is often powered off. Image generation
+  (`Flux-2-Klein-4B`) is a separate Lemonade slot, not a profile concern.

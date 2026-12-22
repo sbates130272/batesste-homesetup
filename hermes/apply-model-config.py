@@ -78,6 +78,11 @@ DEAD_PATHS = (
     ("skills", "hooks[0]"),
     ("display", "whatsapp"),
     ("providers", "snoc-strix", "request_timeout_seconds"),
+    # The retired 4B fallback's per-model timeout block, retired 2026-12-20
+    # when the fallback moved to FLM (strix) and MiniCPM5 (gaming). An
+    # apply only touches keys an overlay names, so a key dropped from
+    # models.yaml survives in the live config unless it is listed here.
+    ("providers", "custom", "models", "Qwen3.5-4B-MTP-GGUF"),
 )
 
 # How many of this script's own backups to keep per config file.
