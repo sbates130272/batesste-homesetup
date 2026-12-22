@@ -147,6 +147,11 @@ providers:
       # where a 180s ceiling would kill long turns. The cost is that a
       # sleeping amd-laptop can stall a fallback turn up to
       # request_timeout_seconds before the chain moves on.
+      #
+      # MiniCPM5 is not only a fallback, though: it is the coder profile's
+      # own model and the `code` delegation route's, and this cap is global
+      # per model name, so those turns are held to 180s as well. That is
+      # accepted: they are meant to be the short ones.
       MiniCPM5-15B-A2.5B-GGUF-Q4_K_M:
         timeout_seconds: 180
         stale_timeout_seconds: 180

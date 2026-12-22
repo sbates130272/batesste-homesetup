@@ -55,10 +55,12 @@ offline:
   write back a file holding this folder's keys and none of Hermes' own.
 - **It drops nothing it does not own.** An apply that would remove a
   top-level key, or a plugin from `plugins.enabled`, refuses to write.
-  The two deliberate exceptions are `mcp_servers` and
-  `command_allowlist`, which are replaced whole — a server or an
-  "always" approval added on the box and not in this folder is gone
-  after the next deploy, and the dry run shows it going.
+  What it does own, it owns whole: `mcp_servers` is replaced, and so is
+  every list an overlay names, because a merge replaces a list rather
+  than adding to it: `command_allowlist`, `toolsets`,
+  `fallback_providers`, and the delegation chain and routes. A server,
+  an "always" approval or a route added on the box and not in this
+  folder is gone after the next deploy, and the dry run shows it going.
 - **It does not write over a save it did not see.** If `config.yaml`
   changes between the read and the write, nothing is written.
 - **Everything it replaces is kept.** `config.yaml` and `.env` go to
@@ -74,11 +76,12 @@ configuration with file tools"), so it used shell commands instead, and
 within two minutes had cut the file off after the providers block.
 Nothing rebuilt what was lost. Hermes kept five copies of the broken
 file as `config.yaml.corrupt.*`, and the file that was left had no
-`plugins` section; sixteen other top-level sections are still missing
+`plugins` section and none of sixteen other top-level sections
 (`timezone`, `sessions`, `terminal`, `skills` and others). The plugins
-[`gateway.yaml`](./gateway.yaml) names came back at the next apply. The
-rest did not, because nothing here names them; the last full copy is
-`config.yaml.corrupt.20261220-175213` in the backups directory.
+this folder declared at the time came back at the next apply. The rest
+did not, because nothing here names them. They were put back by hand on
+2026-12-21 from the last full copy, which is kept as
+`~/.hermes/backups/keep/config.yaml.before-2026-12-20-truncation`.
 
 ## Plugins
 
