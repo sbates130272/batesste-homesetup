@@ -21,11 +21,12 @@ of decisions that would otherwise be lost on the next update:
 | [`apply-model-config.py`](./apply-model-config.py) | Merges those into `~/.hermes/config.yaml` and any profiles |
 | [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env` |
 | [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
-| [`gateway.yaml`](./gateway.yaml) | The Webapp listener, the WhatsApp bridge port, and the plugins that must stay enabled |
+| [`gateway.yaml`](./gateway.yaml) | The Webapp listener and the WhatsApp bridge port |
+| [`plugins.yaml`](./plugins.yaml), [`check-plugins.py`](./check-plugins.py) | Which plugins each agent has to have enabled, and the check that every agent still does |
 | [`env.manifest`](./env.manifest), [`check-env.sh`](./check-env.sh) | Which variables `~/.hermes/.env` must hold, checked by name |
 | [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
-| [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The session-title-clamp hook plugin; the repo copy is the source of truth, `deploy.sh` installs it into `~/.hermes/plugins/` |
+| [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The session-title-clamp hook plugin; the repo copy is the source of truth, `deploy.sh` installs it for every agent |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
 ```bash
@@ -79,6 +80,46 @@ file as `config.yaml.corrupt.*`, and the file that was left had no
 rest did not, because nothing here names them; the last full copy is
 `config.yaml.corrupt.20261220-175213` in the backups directory.
 
+## Plugins
+
+`plugins.enabled` in a config file is the only thing that makes a plugin
+load, and a name that goes missing from it goes missing silently.
+[`plugins.yaml`](./plugins.yaml) is the record of what should be there:
+every plugin this deployment depends on, which agents need it, where it
+comes from, and why the ones left off are left off.
+
+Each agent has its own plugins. The default agent loads from
+`~/.hermes/plugins/` and its own `plugins.enabled`; each fleet profile
+loads from `~/.hermes/profiles/<name>/plugins/` and its own list. A plugin
+on the default agent is not on Coder, Homelab or Life unless
+`plugins.yaml` gives it `profiles: all`, which today is the title hook
+and the mobile connector.
+
+The apply adds missing names and never removes one. `deploy.sh` copies
+the plugins whose source is in this folder into every agent that needs
+them, and then runs [`check-plugins.py`](./check-plugins.py), dry runs
+included:
+
+```bash
+./check-plugins.py          # read-only, any time
+```
+
+It fails when a needed plugin is not installed, is not in
+`plugins.enabled`, or is in `plugins.disabled` (which wins over enabled),
+and prints the command that fixes each. It warns about a plugin that is
+enabled on the box but not named in `plugins.yaml`, because nothing would
+bring that one back. A catalog plugin at a different revision than the
+one recorded is only noted: Hermes updates catalog plugins by itself.
+
+Two things it cannot see:
+
+- **Whether a page is switched on in the browser.** The web app keeps
+  the on/off choice for each of its own plugin pages in that browser's
+  storage, and Memory Wiki's page ships switched off. It has to be
+  turned on once per browser, in the web app's settings under Plugins.
+  No deploy can do that.
+- **Plugin settings.** `plugins.entries` is not carried here.
+
 ## Installing from nothing
 
 `deploy.sh` assumes an installed Hermes and stops if `~/.hermes` is
@@ -94,16 +135,11 @@ missing. What has to exist before it runs, in order:
    ([it is not derived](#the-home-channel-is-not-derived)).
 4. **The `firefly` MCP server**: its script and a venv built from its
    `requirements.txt`, under `~/.hermes/workspace/mcp/`.
-5. **The Git-sourced plugins** [`gateway.yaml`](./gateway.yaml) enables.
-   Enabling is not installing; `hermes plugins install <owner/repo>`
-   is. The pinned revisions:
-
-   | Plugin | Source | Revision |
-   | --- | --- | --- |
-   | `hermes-talk` | `TheSmokeDev/hermes-talk` | `7dca8ba` |
-   | `hermes-whatsapp-voice` | `ashwanthbalakrishnan5/hermes-whatsapp-voice` | `562572e` |
-   | `hermes-mobile-app-connector` | `NousResearch/hermes-official-plugins` | `4dd02de` |
-   | `desktop-inbox` | `Nj07r/hermes-desktop-inbox` | `ffae81f` |
+5. **The catalog plugins** [`plugins.yaml`](./plugins.yaml) declares.
+   Enabling is not installing: each one is installed with
+   `hermes plugins install <catalog name> --enable --yes-deps`, and
+   `plugins.yaml` gives the catalog name and the revision last reviewed.
+   `./check-plugins.py` prints the exact command for any that is missing.
 
 6. **The dashboard login**: `dashboard.basic_auth` in `config.yaml`.
    See [Resetting the dashboard password](#resetting-the-dashboard-password).

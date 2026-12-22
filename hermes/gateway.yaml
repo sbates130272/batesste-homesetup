@@ -49,66 +49,7 @@ platform_hints:
       tours, tips, panes or layouts: don't call gui_tour or show_tip;
       set_theme changes only light, dark and the accent.
 
-# Appended to plugins.enabled if missing, never replacing it: Hermes adds
-# its own defaults to that list on update.
-#
-#   hermes-talk                  OpenAI Realtime speech-to-speech. Leaves
-#                                the tailnet.
-#   hermes-whatsapp-voice        Gemini Live calls over WhatsApp. Leaves
-#                                the tailnet. Enabled but not working as
-#                                of 2026-12-10: the sidecar was never
-#                                paired. Its owner_number setting is a
-#                                phone number and stays out of this file.
-#   hermes-mobile-app-connector  Push and device tools for the mobile app.
-#   session-title-clamp          Local user plugin (~/.hermes/plugins/;
-#                                source in plugins/ here, installed by
-#                                deploy.sh): clamps session titles to 3
-#                                words / 28 characters for the mobile
-#                                sidebar. On 2026-12-20 at 17:52 an agent's
-#                                hand edit of config.yaml cut off the
-#                                plugins section and it stayed off until
-#                                that night; five sessions kept their long
-#                                titles. Declared here so every apply
-#                                re-asserts it.
-#   advanced-delegation          NousResearch official plugin (catalog,
-#                                installed 2026-12-19): per-subagent routing
-#                                for delegate_task -- model routes (a named
-#                                model per child) or profile routes (a child
-#                                runs as one of the fleet profiles). Routes
-#                                are configured with `hermes delegation
-#                                config`; nothing changes in behaviour until
-#                                they are. Declared here like the rest.
-#   memory-wiki                  NousResearch official plugin (catalog,
-#                                installed): Memory Wiki dashboard tab and
-#                                opt-in Desktop page -- browsable subject
-#                                pages and daily logs built from local
-#                                session history -- plus a read-only
-#                                MEMORY.md / USER.md audit panel. A UI
-#                                plugin; register() adds no tools or hooks.
-#                                Found 2026-12-21 dropped from
-#                                plugins.enabled, the same silent-drop as
-#                                session-title-clamp. Declared here so
-#                                every apply re-asserts it.
-#   desktop-inbox                Community plugin (catalog, Nj07r/hermes-
-#                                desktop-inbox, pinned sha): an Inbox pane
-#                                for Hermes Desktop -- a keyboard-driven
-#                                triage queue. Cron jobs, scripts and
-#                                webhooks file items as Desktop conversations;
-#                                pending questions, blocked kanban cards and
-#                                failing cron jobs collect in one place.
-#                                Reads state.db / cron / kanban read-only;
-#                                webhook listener off by default. Installed
-#                                + enabled 2026-12-21; a pane plugin (no
-#                                tools/hooks), hot-reloaded, no restart.
-#                                Declared here so every apply re-asserts it.
-#
-# Enabling is not installing. See README.md for the pinned revisions.
-plugins:
-  enabled:
-    - hermes-talk
-    - hermes-whatsapp-voice
-    - hermes-mobile-app-connector
-    - session-title-clamp
-    - advanced-delegation
-    - memory-wiki
-    - desktop-inbox
+# Plugins are not here. plugins.yaml beside this file names the plugins
+# each agent has to have enabled -- the default agent and the fleet
+# profiles each have their own list -- and check-plugins.py checks every
+# agent against it on each deploy.

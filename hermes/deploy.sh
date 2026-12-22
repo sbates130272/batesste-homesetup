@@ -9,9 +9,9 @@
 # `hermes update` rewrites config.yaml and regenerates the systemd units.
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
-# the model routing, the MCP servers, the gateway's listeners and plugins,
-# the credential sync, the health scripts, the session-title-clamp plugin,
-# and the dashboard's tailscale serve entry.
+# the model routing, the MCP servers, the gateway's listeners, the plugins
+# each agent needs, the credential sync, the health scripts, and the
+# dashboard's tailscale serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -34,9 +34,9 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
-computer-use, approval, voice and gateway overlays, the credential sync,
-the health scripts, the session-title-clamp plugin, and the dashboard's
-tailscale serve entry.
+computer-use, approval, voice and gateway overlays, the plugins each agent
+needs from plugins.yaml, the credential sync, the health scripts, and the
+dashboard's tailscale serve entry.
 
 Options:
   --dry-run     Show what would change without writing anything.
@@ -100,6 +100,38 @@ install_file() {  # install_file <mode> <src> <dst>
         echo "    ${name}"
     fi
     run install -m "$mode" "$src" "$dst"
+}
+
+# The default agent, then every provisioned profile.
+agent_names() {
+    local dir
+    echo default
+    for dir in "${HERMES_HOME}"/profiles/*/; do
+        if [[ -f "${dir}config.yaml" ]]; then
+            basename "${dir}"
+        fi
+    done
+}
+
+# Every agent's plugins against plugins.yaml. Read-only. check-plugins.py
+# works from files; what Hermes itself reports for each agent is added so
+# that a plugin the config enables but Hermes does not list fails too.
+# Returns non-zero if a needed plugin is missing or off.
+check_plugins() {
+    local listings name file rc=0 args=()
+    listings="$(mktemp -d)"
+    while IFS= read -r name; do
+        file="${listings}/${name}.json"
+        if [[ "${name}" == default ]]; then
+            "${HERMES_BIN}" plugins list --json > "${file}" 2>/dev/null < /dev/null || true
+        else
+            "${HERMES_BIN}" -p "${name}" plugins list --json > "${file}" 2>/dev/null < /dev/null || true
+        fi
+        args+=(--list-json "${name}=${file}")
+    done < <(agent_names)
+    "${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" "${args[@]}" | sed 's/^/    /' || rc=1
+    rm -rf "${listings}"
+    return "${rc}"
 }
 
 if [[ ! -d "${HERMES_HOME}" ]]; then
@@ -202,20 +234,24 @@ for f in "${SCRIPT_DIR}"/scripts/*.sh; do
     install_file 0755 "$f" "${WORKSPACE_SCRIPTS}/$(basename "$f")"
 done
 
-# The session-title-clamp plugin: a user plugin (plugin.yaml, entry
-# main.py:register) that clamps session titles for the mobile sidebar.
-# It lives in ~/.hermes/plugins, which is where Hermes loads it from.
-# ~/.hermes/skills/session-title-clamp is an abandoned first draft that
-# nothing loads; this repo briefly carried that copy by mistake.
-# gateway.yaml keeps the plugin in plugins.enabled; this keeps its files.
-echo "==> Installing the session-title-clamp plugin..."
-SRC_PLUGIN="${SCRIPT_DIR}/plugins/session-title-clamp"
-DST_PLUGIN="${HERMES_HOME}/plugins/session-title-clamp"
-run mkdir -p "${DST_PLUGIN}"
-for f in "${SRC_PLUGIN}"/*; do
-    [[ -f "$f" ]] || continue
-    install_file 0644 "$f" "${DST_PLUGIN}/$(basename "$f")"
-done
+# The plugins whose source is in plugins/ here (plugins.yaml, source:
+# local), copied into the plugins/ directory of every agent that needs
+# them -- each agent, the default one and every profile, loads plugins
+# from its own. Hermes cannot restore these from a catalog. plugins.yaml
+# keeps them in each agent's plugins.enabled; this keeps their files.
+# (~/.hermes/skills/session-title-clamp is an abandoned first draft of
+# one of them that nothing loads.)
+echo "==> Installing the plugins this repo carries..."
+local_targets="$("${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" --local-targets)"
+while IFS=$'\t' read -r key src dst; do
+    [[ -n "${key}" ]] || continue
+    echo "    ${key} -> ${dst}"
+    run mkdir -p "${dst}"
+    for f in "${src}"/*; do
+        [[ -f "$f" ]] || continue
+        install_file 0644 "$f" "${dst}/$(basename "$f")"
+    done
+done <<<"${local_targets}"
 
 # The rooms and devices the agent is told about, generated from
 # ../house/inventory.yaml. Installed into the skill that already holds
@@ -253,6 +289,10 @@ else
 fi
 
 if $DRY_RUN; then
+    # As things stand now, before anything a real deploy would change:
+    # a plugin reported missing here is one the deploy is about to restore.
+    echo "==> Plugins, as they are now..."
+    check_plugins || true
     echo "==> Dry run complete. Nothing was written."
     exit 0
 fi
@@ -322,6 +362,14 @@ sys.exit(0 if d.get("backend") == "model_map" and {"fast", "code"} <= routes els
 PY
 then
     echo "    delegation routes: backend or fast/code missing from the live config"
+    STATUS=1
+fi
+
+# The plugins are the other thing a rewrite drops without a word:
+# plugins.enabled is all that makes one load. Every agent is checked
+# against plugins.yaml, from its files and from what Hermes itself
+# reports.
+if ! check_plugins; then
     STATUS=1
 fi
 

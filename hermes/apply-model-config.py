@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Merge this repo's Hermes config overlays into ~/.hermes/config.yaml.
 
-Six files, each owning one decision: models.yaml the model routing,
+Seven files, each owning one decision: models.yaml the model routing,
 mcp.yaml the MCP servers, computer-use.yaml the computer-use toolset and Bot Screen,
 approvals.yaml the permanent approval allowlist, voice.yaml the STT and
-TTS providers, gateway.yaml the Webapp listener, the WhatsApp bridge port
-and the plugins that must stay enabled.
+TTS providers, gateway.yaml the Webapp listener and the WhatsApp bridge
+port, plugins.yaml the plugins each agent has to have enabled.
 
 The Hermes installer owns config.yaml: it rewrites it on every update and
 adds keys as the schema version moves. So this does not template the file,
@@ -26,8 +26,11 @@ in this repo was able to remove them. mcp.yaml names the whole set.
 it is a list, and deep_merge replaces lists.
 
 `plugins.enabled` is the one list that is NOT replaced. Hermes adds its
-own default plugins to it on update, so gateway.yaml names only the ones
-this deployment needs and they are appended if missing.
+own default plugins to it, and the owner enables others on the box, so
+plugins.yaml names only the ones this deployment needs and they are
+appended if missing -- to the default agent's config and, for a plugin
+whose `profiles` says so, to each provisioned profile's. What plugins.yaml
+means is decided in one place, check-plugins.py, which this loads.
 
 Profiles: `profile_overrides` in models.yaml routes each named profile and
 is stripped before the main config is written; `profiles/<name>/overlay.yaml`
@@ -47,13 +50,14 @@ Usage:
     ./apply-model-config.py [--dry-run] [--config PATH] [--models PATH]
                             [--mcp PATH] [--computer-use PATH]
                             [--approvals PATH] [--voice PATH]
-                            [--gateway PATH] [--profile NAME]
-                            [--profile-overlays PATH]
+                            [--gateway PATH] [--plugins PATH]
+                            [--profile NAME] [--profile-overlays PATH]
 """
 
 import argparse
 import copy
 import difflib
+import importlib.util
 import os
 import pathlib
 import shutil
@@ -110,6 +114,23 @@ DEFAULT_COMPUTER_USE = HERE / "computer-use.yaml"
 DEFAULT_APPROVALS = HERE / "approvals.yaml"
 DEFAULT_VOICE = HERE / "voice.yaml"
 DEFAULT_GATEWAY = HERE / "gateway.yaml"
+DEFAULT_PLUGINS = HERE / "plugins.yaml"
+
+
+def load_check_plugins():
+    """check-plugins.py as a module. It owns what plugins.yaml means, so the
+    apply and the check cannot disagree about which agent needs what."""
+    spec = importlib.util.spec_from_file_location("check_plugins", HERE / "check-plugins.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ensure_plugins(config, names):
+    """Add names to config's plugins.enabled request, keeping what is there."""
+    if names:
+        wanted = config.setdefault("plugins", {}).setdefault("enabled", [])
+        wanted.extend(name for name in names if name not in wanted)
 
 
 def deep_merge(base, overlay):
@@ -305,6 +326,9 @@ def main():
                         help="permanent approval allowlist; skipped if the file is absent")
     parser.add_argument("--voice", type=pathlib.Path, default=DEFAULT_VOICE,
                         help="STT and TTS providers; skipped if the file is absent")
+    parser.add_argument("--plugins", type=pathlib.Path, default=DEFAULT_PLUGINS,
+                        help="plugins each agent has to have enabled; skipped if the "
+                             "file is absent")
     parser.add_argument("--gateway", type=pathlib.Path, default=DEFAULT_GATEWAY,
                         help="Webapp listener, bridge port and required plugins; "
                              "skipped if the file is absent")
@@ -357,6 +381,14 @@ def main():
     if args.gateway.exists():
         deep_merge(desired, yaml.safe_load(args.gateway.read_text()) or {})
 
+    # The one overlay that reaches profiles by name: every agent has its
+    # own plugins.enabled, and plugins.yaml says which plugins each needs.
+    plugin_check = plugin_manifest = None
+    if args.plugins.exists():
+        plugin_check = load_check_plugins()
+        plugin_manifest = plugin_check.load_manifest(args.plugins)
+        ensure_plugins(desired, plugin_check.wanted(plugin_manifest, "default"))
+
     changed = apply_to(args.config, desired, "config.yaml", args.dry_run,
                        replace_keys=("mcp_servers",))
 
@@ -389,6 +421,8 @@ def main():
         overlay_path = args.profile_overlays / name / "overlay.yaml"
         if overlay_path.exists():
             deep_merge(overlay, yaml.safe_load(overlay_path.read_text()) or {})
+        if plugin_manifest is not None:
+            ensure_plugins(overlay, plugin_check.wanted(plugin_manifest, name))
         # supports_vision follows the model the profile actually uses, not
         # the main agent's: claiming vision on a text-only model makes
         # Hermes send image_url parts the endpoint will reject. The lookup

@@ -194,6 +194,105 @@ cat "$T/clamp.out"
 grep -q '^FAIL\|Traceback' "$T/clamp.out" && FAILED=1
 [ -s "$T/clamp.out" ] || fail "title clamp assertions ran"
 
+echo "== check-plugins.py"
+# A scratch Hermes home with a default agent and one profile, and a small
+# manifest: `core` for the default agent, `everywhere` (source: local)
+# for every agent, `known` ignored.
+P="$T/plugins-home"
+M="$T/plugins-manifest"
+mkdir -p "$P/plugins/core" "$P/plugins/everywhere" "$P/profiles/bot/plugins/everywhere" \
+         "$M/plugins/everywhere"
+cat > "$M/plugins.yaml" <<'EOF'
+plugins:
+  core:
+    catalog: hermes-core
+    tier: official
+    reviewed: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    state: enabled
+  everywhere:
+    source: local
+    state: enabled
+    profiles: all
+  known:
+    catalog: known
+    state: ignored
+EOF
+echo 'name: core' > "$P/plugins/core/plugin.yaml"
+for d in "$M/plugins/everywhere" "$P/plugins/everywhere" "$P/profiles/bot/plugins/everywhere"; do
+    echo 'name: everywhere' > "$d/plugin.yaml"; echo 'pass' > "$d/main.py"
+done
+echo '{"core": {"catalog": {"name": "hermes-core", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}' \
+    > "$P/plugins/.install-metadata.json"
+printf 'plugins:\n  enabled: [core, everywhere, known]\n  disabled: []\n' > "$P/config.yaml"
+printf 'plugins:\n  enabled: [everywhere, known]\n' > "$P/profiles/bot/config.yaml"
+plugcheck() { "$HERMES/check-plugins.py" --home "$P" --manifest "$M/plugins.yaml" "$@"; }
+
+plugcheck > "$T/pc-ok.out" 2>&1 && ok "a healthy home passes" || { fail "a healthy home passes"; sed 's/^/        /' "$T/pc-ok.out"; }
+expect "every agent is checked"              'bot: 1 of 1 needed plugins' "$T/pc-ok.out"
+if grep -q 'known' "$T/pc-ok.out"; then fail "an ignored plugin is never reported"; else ok "an ignored plugin is never reported"; fi
+
+# The 2026-12-20 failure: plugins.enabled emptied, the files intact.
+printf 'plugins:\n  enabled: []\n' > "$P/config.yaml"
+plugcheck > "$T/pc-lost.out" 2>&1 && fail "an emptied plugins.enabled fails" || ok "an emptied plugins.enabled fails"
+expect "the lost plugin is named"            'default: core is not in plugins.enabled' "$T/pc-lost.out"
+expect "another agent is unaffected"         '\[ ok \] bot:' "$T/pc-lost.out"
+
+# Disabled wins over enabled, so a name in both lists is off.
+printf 'plugins:\n  enabled: [core, everywhere]\n  disabled: [core]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-dis.out" 2>&1 && fail "a plugin in plugins.disabled fails" || ok "a plugin in plugins.disabled fails"
+expect "the remedy is the enable command"    'hermes plugins enable core' "$T/pc-dis.out"
+
+# A profile that lost the plugin's files: the remedy names the profile.
+printf 'plugins:\n  enabled: [core, everywhere, extra]\n  "enabled[3]": everywhere\n' > "$P/config.yaml"
+mv "$P/profiles/bot/plugins/everywhere" "$T/everywhere.gone"
+plugcheck > "$T/pc-miss.out" 2>&1 && fail "a missing plugin directory fails" || ok "a missing plugin directory fails"
+expect "the profile is named"                'bot: everywhere is not installed' "$T/pc-miss.out"
+expect "an undeclared plugin is reported"    'WARN.*default: extra is enabled but not in plugins.yaml' "$T/pc-miss.out"
+expect "a stray key is reported"             "WARN.*stray key 'enabled\[3\]'" "$T/pc-miss.out"
+mv "$T/everywhere.gone" "$P/profiles/bot/plugins/everywhere"
+
+# Things that are worth saying but are not failures.
+printf 'plugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+echo '{"core": {"catalog": {"name": "hermes-core", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}' \
+    > "$P/plugins/.install-metadata.json"
+echo 'changed on the box' > "$P/plugins/everywhere/main.py"
+plugcheck > "$T/pc-note.out" 2>&1 && ok "a moved revision and a local edit do not fail" || fail "a moved revision and a local edit do not fail"
+expect "the moved revision is noted"         'note.*core is at bbbbbbbb; this repo last reviewed aaaaaaaa' "$T/pc-note.out"
+expect "the local edit is reported"          'WARN.*everywhere differs from the copy in this repo' "$T/pc-note.out"
+
+# What Hermes itself reports outranks the files.
+echo '[{"name": "core", "status": "disabled"}, {"name": "everywhere", "status": "enabled"}]' > "$T/list.json"
+plugcheck --list-json "$T/list.json" > "$T/pc-list.out" 2>&1 && fail "a plugin Hermes reports disabled fails" || ok "a plugin Hermes reports disabled fails"
+expect "what Hermes reported is quoted"      'Hermes itself reports core as disabled' "$T/pc-list.out"
+
+# A config Hermes would call corrupt is not read past.
+printf 'plugins:\n  enabled: [core]\nplugins:\n  enabled: []\n' > "$P/config.yaml"
+plugcheck > "$T/pc-dup.out" 2>&1 && fail "a config with a duplicate key fails" || ok "a config with a duplicate key fails"
+expect "the duplicate key is named"          "duplicate key 'plugins'" "$T/pc-dup.out"
+
+plugcheck --local-targets > "$T/pc-targets.out"
+[ "$(wc -l < "$T/pc-targets.out")" -eq 2 ] && ok "local plugins are targeted at every agent that needs them" \
+    || { fail "local plugins are targeted at every agent that needs them"; sed 's/^/        /' "$T/pc-targets.out"; }
+
+# The apply reads the same manifest. (What a profile gets is checked with
+# the fleet, below.)
+python3 - "$T/config.yaml" <<'PY' > "$T/pc-apply.out" 2>&1 || true
+import sys, yaml
+c = yaml.safe_load(open(sys.argv[1]))
+enabled = c["plugins"]["enabled"]
+checks = {
+    "the default agent gets every plugin declared for it":
+        {"hermes-talk", "session-title-clamp", "memory-wiki", "advanced-delegation",
+         "desktop-inbox", "hermes-mobile-app-connector", "hermes-whatsapp-voice"} <= set(enabled),
+    "an ignored plugin is not added": "skill-retrieval" not in enabled and "homeassistant" not in enabled,
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/pc-apply.out"
+grep -q '^FAIL\|Traceback' "$T/pc-apply.out" && FAILED=1
+[ -s "$T/pc-apply.out" ] || fail "plugin apply assertions ran"
+
 echo "== profile fleet"
 # The fleet in models.yaml is coder/homelab/life (`default` is the
 # reserved main agent, routed by the model block). A plain apply skips
@@ -232,6 +331,9 @@ checks = {
     "shared keys pushed down":
         "snoc-strix" in coder.get("providers", {})
         and coder.get("agent", {}).get("minimum_context_length") == 32768,
+    "a profile gets the plugins declared for every agent, and only those":
+        (coder.get("plugins") or {}).get("enabled")
+        == ["hermes-mobile-app-connector", "session-title-clamp"],
 }
 for name, passed in checks.items():
     print(("ok    " if passed else "FAIL  ") + name)
