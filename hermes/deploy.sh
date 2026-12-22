@@ -10,7 +10,8 @@
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
 # the model routing, the MCP servers, the gateway's listeners and plugins,
-# the credential sync, and the health scripts.
+# the credential sync, the health scripts, and the dashboard's tailscale
+# serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -34,7 +35,7 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
 computer-use, approval, voice and gateway overlays, the credential sync,
-and the health scripts.
+the health scripts, and the dashboard's tailscale serve entry.
 
 Options:
   --dry-run     Show what would change without writing anything.
@@ -198,6 +199,31 @@ if [[ -f "${HOUSE_MD}" && -d "${SKILL_REFS}" ]]; then
     fi
 fi
 
+# The dashboard's way into the tailnet: svc:hermes, a Tailscale service
+# with its own virtual IP and the name hermes.fold-leaffish.ts.net,
+# pointed straight at the gateway on 127.0.0.1:9119. webapp.public_url
+# in gateway.yaml is that same name, and it has to be: the Host guard
+# (GHSA-ppp5-vxwm-4cf7) accepts loopback and the public_url hostname and
+# nothing else, so no other tailnet name reaches the dashboard and no
+# proxy is needed to rewrite one. The service resource itself is defined
+# in the tailnet (admin console), which this cannot create.
+echo "==> Asserting the tailscale serve entry..."
+svc_hermes="$(tailscale serve get-config --service=svc:hermes 2>/dev/null || true)"
+if grep -q "127.0.0.1:9119" <<<"${svc_hermes}"; then
+    echo "    svc:hermes (present)"
+else
+    echo "    svc:hermes: pointing at the gateway"
+    # The CLI form, not `set-config`: set-config infers the serve scheme
+    # from the target and refuses an http target on 443 ("already
+    # serving https"). --bg is the default when --service is set.
+    if ! run tailscale serve --service=svc:hermes --https=443 http://127.0.0.1:9119; then
+        echo "    svc:hermes: FAILED -- the service resource may not exist in"
+        echo "    this tailnet. Create a service named 'hermes' in the Tailscale"
+        echo "    admin console (Services), then re-run this deploy."
+        SERVE_OK=false
+    fi
+fi
+
 if $DRY_RUN; then
     echo "==> Dry run complete. Nothing was written."
     exit 0
@@ -233,6 +259,11 @@ echo "    dashboard on 127.0.0.1:9119: HTTP ${code:-000}"
 
 if ! ${ENV_OK:-true}; then
     echo "    environment: required variables are missing (see above)"
+    STATUS=1
+fi
+
+if ! ${SERVE_OK:-true}; then
+    echo "    tailscale serve: not fully asserted (see above)"
     STATUS=1
 fi
 

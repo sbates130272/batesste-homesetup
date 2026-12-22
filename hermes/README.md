@@ -166,7 +166,7 @@ status` sweep and needs `--user` on every command.
 | What | Listens on | Reached via |
 | --- | --- | --- |
 | `hermes-gateway.service`, API server | `127.0.0.1:8642` | this host only, bearer key |
-| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `tailscale serve :9119`, then `dashboard.basic_auth` |
+| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `svc:hermes` (`https://hermes.fold-leaffish.ts.net`), then `dashboard.basic_auth` |
 | Bot Screen (Xvnc + Xfce, child of the gateway) | a Unix socket under `~/.hermes/bot-desktop/` | the dashboard and Hermex only |
 | WhatsApp bridge (child of the gateway) | `127.0.0.1:3020` | the gateway only |
 
@@ -224,13 +224,14 @@ imports Hermes modules has to be run with `venv/bin/python` from the
 checkout directory, because the managed interpreter invoked by hand does
 not have the dependencies on its path.
 
-The dashboard's path through nginx is not incidental — see
-[Appendix: why nginx is in the path](#appendix-a--the-dashboard-and-port-9119).
+How the dashboard reaches the tailnet, and why nginx was in that path
+twice and is in it no longer, is in
+[Appendix A](#appendix-a--the-dashboard-and-port-9119).
 
 ## Front ends
 
-Two, and they are the same server: the dashboard at `:9119` in a browser,
-and Hermex on a phone, which talks to that dashboard. Both get chat, the
+Two, and they are the same server: the dashboard at
+`https://hermes.fold-leaffish.ts.net` in a browser, and Hermex on a phone, which talks to that dashboard. Both get chat, the
 Git review pane, files and the Bot Screen. Both log in with
 `dashboard.basic_auth`.
 
@@ -273,7 +274,7 @@ Everything the server side needs is already in `~/.hermes/config.yaml`:
 
 | Key | What it is |
 | --- | --- |
-| `dashboard.public_url` | `https://snoc-beelink.fold-leaffish.ts.net:9119` — the exact address the phone uses |
+| `dashboard.public_url` | `https://hermes.fold-leaffish.ts.net` — the exact address the phone uses |
 | `dashboard.basic_auth.username` | compared exactly, case-sensitively |
 | `dashboard.basic_auth.password_hash` | scrypt; the password itself is stored nowhere |
 | `dashboard.basic_auth.secret` | signs sessions; leave it alone |
@@ -283,12 +284,11 @@ it is also what lets the dashboard accept the tailnet hostname
 (Appendix A). The gateway's listener reads `webapp.public_url`, not this
 key; [`gateway.yaml`](./gateway.yaml) keeps the two identical.
 
-In the app, add a server with the `public_url` value exactly: `https`, the
-`:9119`, no path. Not the bare hostname — 443 on this host is the Funnel
-gateway, a different service, and answers `/api/status` with 404. Type
-the credentials rather than
-accepting autofill: several unrelated logins live on this hostname at
-other ports.
+In the app, add a server with the `public_url` value exactly: `https`,
+the alias, no port and no path. Until 2026-12-21 the address was the
+node's own name, `https://snoc-beelink.fold-leaffish.ts.net:9119`; the
+dashboard now answers that with `400 Invalid Host header`, so a client
+still configured with it has to be moved, not retried.
 
 A failed attempt is recorded in `~/.hermes/logs/dashboard-auth.log` as
 `login_failure` with `invalid_credentials`, which does not say which half
@@ -935,8 +935,9 @@ update the phone before the host next time.
 This is history. The dashboard was its own unit until 2026-12-06, when
 the gateway took over 9119 and began binding it from `webapp.host`. The
 drop-in and the nginx shim described below did their jobs until then and
-were both removed on 2026-12-10; `tailscale serve :9119` points straight
-at the gateway.
+were both removed on 2026-12-10; `tailscale serve` points straight at the
+gateway, and since 2026-12-21 it does so under the dashboard's own name
+([the last section](#the-tailscale-serve-entry-is-deploy-owned)).
 
 The stock unit passes `--host 0.0.0.0`, which claimed 9119 on the LAN
 address and the tailnet address as well as loopback. tailscaled needs
@@ -1019,6 +1020,32 @@ retired.
 
 Changing the header renames the cookies, so it signs every browser out
 once.
+
+### The `tailscale serve` entry is deploy-owned
+
+One entry carries the dashboard into the tailnet, and `deploy.sh`
+re-asserts it on every run: `svc:hermes`, a Tailscale service with its
+own virtual IP and the name `hermes.fold-leaffish.ts.net`, pointed
+straight at the gateway on `127.0.0.1:9119`.
+
+`public_url` is that same name, and the two have to move together. The
+Host guard accepts loopback and the `public_url` hostname and nothing
+else — one hostname, not a list. While `public_url` was still the node's
+name, the alias pointed at 9119 answered `/` with the auth redirect and
+400ed every authenticated path, which looks half-alive. For one night
+(2026-12-20) an nginx vhost on `127.0.0.1:9120` papered over that by
+rewriting `Host`, `Origin` and the gateway's redirects; it was the
+second shim this appendix has seen off. Making the alias the
+`public_url` removed the need for it: checked on 2026-12-21, `/login`
+and `/api/status` answer 200 through the alias and an authenticated path
+answers 401 from the auth layer, not 400 from the guard.
+
+The cost is the old address. `https://snoc-beelink.fold-leaffish.ts.net:9119`
+now gets `400 Invalid Host header`, so every client has to use the
+alias. The service resource behind the alias is defined in the tailnet
+itself (admin console, Services), so a fresh tailnet needs that step by
+hand before a deploy can configure it — `deploy.sh` prints the
+instruction if the resource is missing.
 
 ## Appendix B — a duplicate system unit that restarted 140,989 times
 
