@@ -369,15 +369,22 @@ plugcheck --local-targets > "$T/pc-targets.out"
 
 # The apply reads the same manifest. (What a profile gets is checked with
 # the fleet, below.)
-python3 - "$T/config.yaml" <<'PY' > "$T/pc-apply.out" 2>&1 || true
+python3 - "$T/config.yaml" "$HERMES/plugins.yaml" <<'PY' > "$T/pc-apply.out" 2>&1 || true
 import sys, yaml
 c = yaml.safe_load(open(sys.argv[1]))
+manifest = yaml.safe_load(open(sys.argv[2]))["plugins"]
 enabled = c["plugins"]["enabled"]
+# Read straight from plugins.yaml, not through check-plugins.py, so this
+# does not agree with the apply merely by sharing its code.
+for_default = [k for k, e in manifest.items() if e["state"] == "enabled"
+               and (e.get("profiles") in (None, "all") or "default" in e["profiles"])]
+ignored = [k for k, e in manifest.items() if e["state"] == "ignored"]
+added = set(enabled) - {"google", "qqbot"}      # those two were in the fixture already
 checks = {
     "the default agent gets every plugin declared for it":
-        {"hermes-talk", "session-title-clamp", "memory-wiki", "advanced-delegation",
-         "desktop-inbox", "hermes-mobile-app-connector", "hermes-whatsapp-voice"} <= set(enabled),
-    "an ignored plugin is not added": "skill-retrieval" not in enabled and "homeassistant" not in enabled,
+        bool(for_default) and set(for_default) <= set(enabled),
+    "an ignored plugin is not added": bool(ignored) and not (set(ignored) & added),
+    "what was enabled before stays enabled": enabled[:2] == ["google", "qqbot"],
 }
 for name, passed in checks.items():
     print(("ok    " if passed else "FAIL  ") + name)
@@ -404,12 +411,16 @@ fleet_apply > "$T/f1.out"
 expect "unprovisioned profiles are skipped" 'profiles/homelab: no config\.yaml' "$T/f1.out"
 expect "a provisioned profile is applied"   'profiles/coder/config\.yaml \(merged\)' "$T/f1.out"
 
-python3 - "$T/profiles" <<'PY' > "$T/fassert.out" 2>&1 || true
+python3 - "$T/profiles" "$HERMES/plugins.yaml" <<'PY' > "$T/fassert.out" 2>&1 || true
 import sys, yaml
 from pathlib import Path
 profiles = Path(sys.argv[1])
 coder = yaml.safe_load((profiles / "coder" / "config.yaml").read_text())
 life = yaml.safe_load((profiles / "life" / "config.yaml").read_text())
+manifest = yaml.safe_load(open(sys.argv[2]))["plugins"]
+wanted = {k: e for k, e in manifest.items() if e["state"] == "enabled"}
+for_all = [k for k, e in wanted.items() if e.get("profiles") == "all"]
+default_only = [k for k, e in wanted.items() if e.get("profiles") is None]
 checks = {
     "coder routes to its own model and provider":
         coder["model"]["default"] == "MiniCPM5-15B-A2.5B-GGUF-Q4_K_M"
@@ -425,8 +436,8 @@ checks = {
         "snoc-strix" in coder.get("providers", {})
         and coder.get("agent", {}).get("minimum_context_length") == 32768,
     "a profile gets the plugins declared for every agent, and only those":
-        (coder.get("plugins") or {}).get("enabled")
-        == ["hermes-mobile-app-connector", "session-title-clamp"],
+        bool(for_all) and bool(default_only)
+        and (coder.get("plugins") or {}).get("enabled") == for_all,
 }
 for name, passed in checks.items():
     print(("ok    " if passed else "FAIL  ") + name)

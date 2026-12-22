@@ -92,8 +92,8 @@ Each agent has its own plugins. The default agent loads from
 `~/.hermes/plugins/` and its own `plugins.enabled`; each fleet profile
 loads from `~/.hermes/profiles/<name>/plugins/` and its own list. A plugin
 on the default agent is not on Coder, Homelab or Life unless
-`plugins.yaml` gives it `profiles: all`, which today is the title hook
-and the mobile connector.
+`plugins.yaml` gives it `profiles: all`, which today is Memory Wiki, the
+title hook and the mobile connector.
 
 The apply adds missing names and never removes one. `deploy.sh` copies
 the plugins whose source is in this folder into every agent that needs
@@ -1195,6 +1195,13 @@ and are not this repository's to own.
 A profile no overlay names is exactly how a second resident model appears,
 which is why provisioning refuses undeclared names and `apply-model-config.py`
 skips profiles that have no `config.yaml`.
+
+The first deploy of a new profile ends with a plugin failure: the deploy
+copies in the plugins this folder carries and enables what `plugins.yaml`
+gives every agent, but it never installs from the catalog. Run the
+command the check prints (today that is
+`hermes -p <name> plugins install hermes-memory-wiki --enable --yes-deps`)
+and then `./deploy.sh` again.
 
 ### CLI
 
