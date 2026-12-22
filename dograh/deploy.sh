@@ -163,6 +163,8 @@ else
     echo "    generating .env with fresh secrets..."
     if $DRY_RUN; then
         echo "[dry-run] write .env (mode 0600) with generated secrets"
+        # So that the rest of the dry run can read the compose file.
+        export TURN_SECRET=not-written-in-a-dry-run
     else
         (
             umask 077
@@ -179,6 +181,35 @@ EOF
         )
     fi
 fi
+
+# Two things the compose file takes from here and not from .env, both for
+# the relay (see the override):
+#   TURN_PEERS       the addresses it may relay to: the stack's own
+#                    network without its gateway, as the network is now;
+#   TURN_CONFIG_REV  a digest of the relay's config, that range and its
+#                    secret, so that a change in any of them replaces the
+#                    relay's container. The secret goes into the digest
+#                    and nowhere else.
+TURN_PEERS="$(docker network inspect dograh_app-network \
+        --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null \
+    | python3 -c '
+import ipaddress, sys
+nets = [ipaddress.ip_network(n) for n in sys.stdin.read().split() if ":" not in n]
+if len(nets) == 1 and nets[0].num_addresses >= 8:
+    print(f"{nets[0].network_address + 2}-{nets[0].broadcast_address - 1}")
+' 2>/dev/null || true)"
+if [[ -n "${TURN_PEERS}" ]]; then
+    export TURN_PEERS
+    echo "    relay may reach ${TURN_PEERS} (the stack's network)"
+else
+    echo "    relay may reach all of Docker's ranges this once: the stack's network"
+    echo "    does not exist yet. The next run narrows it."
+fi
+TURN_CONFIG_REV="$( { sed -n '/^configs:/,$p' docker-compose.override.yaml
+                      echo "${TURN_PEERS:-}"
+                      grep '^TURN_SECRET=' .env 2>/dev/null || true
+                    } | sha256sum | cut -c1-16)"
+export TURN_CONFIG_REV
 
 # ---------------------------------------------------------------- preflight
 echo "==> Preflight"
@@ -437,19 +468,24 @@ for url in "http://127.0.0.1:8000/api/v1/health" "http://127.0.0.1:3010" "http:/
     [[ "${code}" == "200" ]] || { [[ "${url}" == *"3010"* && "${code}" == "307" ]] || STATUS=1; }
 done
 
-# The relay for a browser behind SSH forwards. Each line is one way it
-# has been seen or could be broken: published wider than loopback; not
-# answering; the api without the secret (it then hands out no credential,
-# and from a browser that looks like a dead forward); relay-only switched
-# on, which ends every call.
-relay_listeners="$(ss -Htln 'sport = :3478' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
-if [[ "${relay_listeners}" == "127.0.0.1:3478 " ]]; then
-    echo "    relay: listening on 127.0.0.1:3478 only"
-else
-    echo "    relay: expected a listener on 127.0.0.1:3478 only, found: ${relay_listeners:-none}"
-    STATUS=1
-fi
-if python3 - <<'PY'
+# The relay for a browser behind SSH forwards, when the override has it
+# on. Each line is one way it has been seen or could be broken: published
+# wider than loopback; not answering; the api without the secret (it then
+# hands out no credential, and from a browser that looks like a dead
+# forward); relay-only switched on, which ends every call; and the relay
+# and the api holding different secrets, or the relay refusing the api's
+# own address, either of which leaves every call from behind a forward
+# silent while the rest of these pass.
+if grep -q 'ENABLE_COTURN: "true"' docker-compose.override.yaml; then
+    relay_ports="$(docker port dograh-turn-1 2>/dev/null | tr '\n' ' ')"
+    relay_listeners="$(ss -Htln 'sport = :3478' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
+    if [[ "${relay_ports}" == "3478/tcp -> 127.0.0.1:3478 " && "${relay_listeners}" == "127.0.0.1:3478 " ]]; then
+        echo "    relay: published on 127.0.0.1:3478/tcp and nowhere else"
+    else
+        echo "    relay: expected 127.0.0.1:3478/tcp only; published: ${relay_ports:-nothing}; listening: ${relay_listeners:-nothing}"
+        STATUS=1
+    fi
+    if python3 - <<'PY'
 import os, socket, sys
 # A STUN binding request over TCP: the smallest thing a TURN server answers.
 request = b"\x00\x01\x00\x00\x21\x12\xa4\x42" + os.urandom(12)
@@ -461,24 +497,70 @@ except OSError:
     sys.exit(1)
 sys.exit(0 if reply[:2] == b"\x01\x01" and reply[8:20] == request[8:20] else 1)
 PY
-then
-    echo "    relay: answers on that port"
-else
-    echo "    relay: does not answer a STUN request on 127.0.0.1:3478"
-    STATUS=1
-fi
-if docker compose exec -T api sh -c '[ -n "${TURN_SECRET}" ]' 2>/dev/null; then
-    echo "    relay: the api has the relay's secret"
-else
-    echo "    relay: the api has no TURN_SECRET, so it will hand out no credential"
-    STATUS=1
-fi
-relay_health="$(curl -s --noproxy '*' -m 5 http://127.0.0.1:8000/api/v1/health 2>/dev/null || true)"
-if grep -q '"turn_enabled": *true' <<<"${relay_health}" && grep -q '"force_turn_relay": *false' <<<"${relay_health}"; then
-    echo "    relay: the api offers it, and does not force every call through it"
-else
-    echo "    relay: /api/v1/health does not say turn_enabled true and force_turn_relay false"
-    STATUS=1
+    then
+        echo "    relay: answers on that port"
+    else
+        echo "    relay: does not answer a STUN request on 127.0.0.1:3478"
+        STATUS=1
+    fi
+    if docker compose exec -T api sh -c '[ -n "${TURN_SECRET}" ]' 2>/dev/null; then
+        echo "    relay: the api has the relay's secret"
+    else
+        echo "    relay: the api has no TURN_SECRET, so it will hand out no credential"
+        STATUS=1
+    fi
+    relay_health="$(curl -s --noproxy '*' -m 5 http://127.0.0.1:8000/api/v1/health 2>/dev/null || true)"
+    if grep -q '"turn_enabled": *true' <<<"${relay_health}" && grep -q '"force_turn_relay": *false' <<<"${relay_health}"; then
+        echo "    relay: the api offers it, and does not force every call through it"
+    else
+        echo "    relay: /api/v1/health does not say turn_enabled true and force_turn_relay false"
+        STATUS=1
+    fi
+    # What a call from behind a forward does, from inside the api
+    # container: a credential made the way the api makes one, a relay
+    # asked for with it, and a packet each way between that relay and the
+    # api's own address. The secret is used there and never printed.
+    if docker compose exec -T api python - <<'PY' >/dev/null 2>&1
+import asyncio, base64, hashlib, hmac, os, time
+import aioice
+
+user = f"{int(time.time()) + 300}:deploy-check"
+password = base64.b64encode(hmac.new(os.environ["TURN_SECRET"].encode(), user.encode(),
+                                     hashlib.sha1).digest()).decode()
+
+async def main():
+    caller = aioice.Connection(ice_controlling=True, turn_server=("turn", 3478),
+                               turn_username=user, turn_password=password, turn_transport="tcp")
+    api = aioice.Connection(ice_controlling=False)
+    await caller.gather_candidates()
+    await api.gather_candidates()
+    relays = [c for c in caller.local_candidates if c.type == "relay"]
+    if not relays:
+        raise SystemExit(1)
+    for candidate in relays:
+        await api.add_remote_candidate(candidate)
+    await api.add_remote_candidate(None)
+    for candidate in api.local_candidates:
+        if candidate.type == "host":
+            await caller.add_remote_candidate(candidate)
+    await caller.add_remote_candidate(None)
+    caller.remote_username, caller.remote_password = api.local_username, api.local_password
+    api.remote_username, api.remote_password = caller.local_username, caller.local_password
+    await asyncio.wait_for(asyncio.gather(caller.connect(), api.connect()), 15)
+    await caller.sendto(b"to the api", 1)
+    await asyncio.wait_for(api.recvfrom(), 5)
+    await api.sendto(b"to the caller", 1)
+    await asyncio.wait_for(caller.recvfrom(), 5)
+
+asyncio.run(main())
+PY
+    then
+        echo "    relay: takes the api's credential and carries packets both ways"
+    else
+        echo "    relay: a relayed path to the api could not be made (its secret or its"
+        echo "    allowed range may not match the api's): docker compose logs turn --tail 30"
+        STATUS=1
+    fi
 fi
 
 if ! $SKIP_HERMES && [[ -n "${HERMES_BIN}" ]]; then
@@ -544,6 +626,7 @@ if [[ ${STATUS} -ne 0 ]]; then
     echo "    docker compose logs api --tail 50"
     echo "    journalctl --user -u batesste-dograh-phone-bridge -n 50"
     echo "    journalctl --user -u batesste-dograh-hermes-voice -n 50"
+    echo "    docker compose logs turn --tail 50"
     exit 1
 fi
 

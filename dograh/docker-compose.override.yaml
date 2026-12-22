@@ -63,6 +63,15 @@
 #   bundle this folder does not carry; hence a service of another name.
 #   The relay's secret is TURN_SECRET in .env, made by deploy.sh.
 #
+#   To switch it off: set ENABLE_COTURN to "false" below and run
+#   deploy.sh. Browsers are then handed no relay and the api looks for
+#   none; the container stays, unused. To take it out altogether, first
+#   `docker compose rm -sf turn` (deploy.sh does not remove a container
+#   whose service has gone), then delete the `turn` service, the
+#   `configs:` block at the end and the four relay lines of the api's
+#   environment, and run deploy.sh. TURN_SECRET has to stay in .env for
+#   as long as the `configs:` block is here.
+#
 # Note: !override is a Compose-spec merge tag (not standard YAML) — editors'
 # YAML linters flag it, but `docker compose config` accepts it. Verify with:
 #   docker compose config --format json | python3 -m json.tool | grep -A2 ports
@@ -132,8 +141,10 @@ services:
       # match vendor behaviour.
       ENABLE_TELEMETRY: "false"
       # The relay (see `turn` below). With these the api hands a browser
-      # the address turn:127.0.0.1:3478 and a short-lived credential made
-      # from TURN_SECRET. 127.0.0.1 is the browser's own machine: on
+      # the address turn:127.0.0.1:3478 and a credential made from
+      # TURN_SECRET that is good for an hour (TURN_CREDENTIAL_TTL; the
+      # vendor's default is a day; a call that is already up is not cut
+      # when it runs out). 127.0.0.1 is the browser's own machine: on
       # amd-laptop that is the SSH forward; on a tailnet device nothing
       # listens there, the attempt fails at once and the call goes direct
       # as before. The api's own attempt at that address fails the same
@@ -146,6 +157,7 @@ services:
       ENABLE_COTURN: "true"
       TURN_HOST: "127.0.0.1"
       TURN_TLS_PORT: "0"
+      TURN_CREDENTIAL_TTL: "3600"
       FORCE_TURN_RELAY: "false"
     restart: unless-stopped
 
@@ -157,6 +169,13 @@ services:
     # the api container is.
     image: coturn/coturn:4.8.0
     command: ["-c", "/etc/coturn/turnserver.conf"]
+    # Compose does not count the content of an inline config when it
+    # decides whether a container is out of date, so a new secret or a
+    # changed rule below would leave the old relay running. deploy.sh
+    # puts a digest of that content, and of the secret, here; a change in
+    # it is a change Compose does see.
+    labels:
+      batesste.turn-config-rev: "${TURN_CONFIG_REV:-unset}"
     configs:
       - source: turnserver
         target: /etc/coturn/turnserver.conf
@@ -194,9 +213,17 @@ configs:
       no-tcp-relay
       log-file=stdout
       simple-log
-      # Relay only to Docker's own address ranges, which is where the api
-      # container is: a credential must not be a way to reach the LAN or
-      # the internet through this box. An allowed range wins over a
-      # denied one.
-      allowed-peer-ip=172.16.0.0-172.31.255.255
+      # One line for each session and what it did; without it only
+      # refusals are logged, and a call that gets no audio leaves no
+      # trace of whether the browser ever reached the relay.
+      verbose
+      # Relay only to the stack's own network, without its gateway (which
+      # is this host): a credential must not be a way to reach this
+      # host's services, the LAN or the internet through this box.
+      # deploy.sh works the range out from the network as it is
+      # (TURN_PEERS); without it, as on the very first run before the
+      # network exists, the range is all of Docker's. An allowed range
+      # wins over a denied one.
+      allowed-peer-ip=${TURN_PEERS:-172.16.0.0-172.31.255.255}
       denied-peer-ip=0.0.0.0-255.255.255.255
+      denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
