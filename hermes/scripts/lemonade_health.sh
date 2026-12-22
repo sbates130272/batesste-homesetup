@@ -107,8 +107,9 @@ load_api_key() {
 # --- Tier 1: reachability ---------------------------------------------------
 
 # Maps each expected model to the endpoint that serves it, read from the
-# live config's providers table: model.default, delegation and the STT
-# model ride the primary endpoint; each fallback rides its own provider.
+# live config's providers table: the default, each fallback, delegation
+# and each auxiliary task that names a model are paired with their own
+# provider's endpoint; the STT model rides the primary.
 # Checking every model against the primary endpoint alone flagged the
 # cross-host fallback -- a gaming model that can never be on strix -- as
 # missing on every run (seen 2026-12-21: MiniCPM5 "not served" while it
@@ -133,6 +134,18 @@ for fb in cfg.get("fallback_providers") or []:
 d = cfg.get("delegation") or {}
 if d.get("model"):
     pairs.append((d["model"], api_for(d.get("provider"))))
+# An auxiliary task that names a model, on the provider it names; one
+# left on `auto` uses the main agent's. A provider that is not in this
+# config's table (a hosted one, say) has no endpoint here to ask: "-".
+for task in (cfg.get("auxiliary") or {}).values():
+    if isinstance(task, dict) and task.get("model"):
+        name = task.get("provider")
+        if name in providers:
+            pairs.append((task["model"], api_for(name)))
+        elif name in (None, "", "auto"):
+            pairs.append((task["model"], api_for(m.get("provider"))))
+        else:
+            pairs.append((task["model"], "-"))
 stt_cfg = cfg.get("stt") or {}
 stt = stt_cfg.get("openai") or {}
 if stt_cfg.get("enabled") and stt_cfg.get("provider") == "openai" and stt.get("model"):
@@ -163,8 +176,9 @@ fetch_models() {
 }
 
 check_reachability() {
-  local pairs model url code missing=() body_files=()
+  local pairs model url code checked=0 skipped=0 missing=() body_files=()
   local -A served=()   # url -> body file, fetched once per endpoint
+  local -A codes=()    # url -> the HTTP status that fetch returned
   pairs=$(model_endpoints)
   if [ -z "$pairs" ]; then
     record "Reachability" "FAIL" "no model/provider pairs resolved from $CONFIG_FILE"
@@ -172,6 +186,12 @@ check_reachability() {
   fi
   while IFS=$'\t' read -r model url; do
     [ -n "$model" ] || continue
+    if [ "$url" = "-" ]; then
+      record "Reachability" "WARN" \
+        "$model not checked: its auxiliary task names a provider with no endpoint in this config"
+      skipped=$((skipped + 1))
+      continue
+    fi
     if [ -z "${served[$url]:-}" ]; then
       local body_file
       body_file=$(mktemp)
@@ -179,6 +199,7 @@ check_reachability() {
       fetch_models "$url" "$body_file"
       code="${ENDPOINT_CODE:-?}"
       served[$url]="$body_file"
+      codes[$url]="$code"
       # Primary-endpoint problems stay hard failures: 401/403 is the
       # September key-rotation outage, named here because that is the
       # fix; anything else means the server Hermes depends on is not
@@ -195,15 +216,27 @@ check_reachability() {
           rm -f "${body_files[@]}"
           return
         fi
-      # A non-primary host that is not answering is the designed state:
-      # snoc-gaming is a gaming PC, off much of the time, and the
-      # fallback chain exists precisely to absorb that. Not a failure.
-      elif [ "$code" != "200" ]; then
-        record "Reachability" "WARN" \
-          "$model on $url not checked: HTTP $code (a powered-off fallback host is normal; the chain absorbs it)"
-        continue
       fi
     fi
+    # A non-primary host that is not answering is the designed state:
+    # snoc-gaming is a gaming PC, off much of the time, and the fallback
+    # chain exists precisely to absorb that. Not a failure -- for the
+    # first model looked up on that host or for any after it.
+    # A host that answers and refuses the key is a different thing: it is
+    # up, and its copy of the key has drifted, which is the failure this
+    # check exists to catch.
+    if [ "${codes[$url]}" = "401" ] || [ "${codes[$url]}" = "403" ]; then
+      record "Reachability" "FAIL" \
+        "$model on $url: HTTP ${codes[$url]} -- that host is up and refuses the key; its copy is out of date"
+      continue
+    fi
+    if [ "${codes[$url]}" != "200" ]; then
+      record "Reachability" "WARN" \
+        "$model on $url not checked: HTTP ${codes[$url]} (a powered-off fallback host is normal; the chain absorbs it)"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    checked=$((checked + 1))
     jq -e --arg m "$model" \
       '[.data[]?.id] | index($m) != null' < "${served[$url]}" >/dev/null 2>&1 \
       || missing+=("$model")
@@ -212,9 +245,13 @@ check_reachability() {
 
   if [ ${#missing[@]} -gt 0 ]; then
     record "Reachability" "FAIL" "HTTP 200 but not served: ${missing[*]}"
+  elif [ "$checked" -eq 0 ]; then
+    record "Reachability" "FAIL" "no configured model could be checked on any endpoint"
   else
+    local note=""
+    [ "$skipped" -gt 0 ] && note=" ($skipped not checked, see the warnings)"
     record "Reachability" "PASS" \
-      "HTTP 200, all ${#EXPECTED_MODELS[@]} configured model(s) served on their own endpoint"
+      "HTTP 200, all $checked reachable model(s) served on their own endpoint$note"
   fi
 }
 
