@@ -65,15 +65,19 @@ offline:
   differs from the repo copy goes to `~/.hermes/backups/deploy/<time>/`
   before it is overwritten.
 
-None of that protects a setting this folder does not carry. On
-2026-12-20 Hermes set the live config aside as corrupt five times in
-half an hour (the first copy has an indentation error at line 371; what
-made the edit is not recorded), rebuilt it each time, and the result had
-an empty `plugins.enabled` and none of sixteen top-level sections the
-earlier file had (`timezone`, `sessions`, `terminal`, `skills` and
-others). The plugins came back because [`gateway.yaml`](./gateway.yaml)
-names them. The rest did not, because nothing here does; the earlier
-file is `config.yaml.corrupt.20261220-175213` in the backups directory.
+None of that protects a setting this folder does not carry, and none of
+it stops another writer. On 2026-12-20 an agent session running on the
+fallback model set out to add a provider to the live config by hand.
+Hermes' file tools refused ("Agent cannot modify security-sensitive
+configuration with file tools"), so it used shell commands instead, and
+within two minutes had cut the file off after the providers block.
+Nothing rebuilt what was lost. Hermes kept five copies of the broken
+file as `config.yaml.corrupt.*`, and the file that was left had no
+`plugins` section; sixteen other top-level sections are still missing
+(`timezone`, `sessions`, `terminal`, `skills` and others). The plugins
+[`gateway.yaml`](./gateway.yaml) names came back at the next apply. The
+rest did not, because nothing here names them; the last full copy is
+`config.yaml.corrupt.20261220-175213` in the backups directory.
 
 ## Installing from nothing
 

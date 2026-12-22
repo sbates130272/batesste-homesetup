@@ -64,11 +64,12 @@ platform_hints:
 #                                source in plugins/ here, installed by
 #                                deploy.sh): clamps session titles to 3
 #                                words / 28 characters for the mobile
-#                                sidebar. The config reset of 2026-12-20
-#                                17:52 emptied plugins.enabled and it stayed
-#                                off until that night; five sessions kept
-#                                their long titles. Declared here so every
-#                                apply re-asserts it.
+#                                sidebar. On 2026-12-20 at 17:52 an agent's
+#                                hand edit of config.yaml cut off the
+#                                plugins section and it stayed off until
+#                                that night; five sessions kept their long
+#                                titles. Declared here so every apply
+#                                re-asserts it.
 #   advanced-delegation          NousResearch official plugin (catalog,
 #                                installed 2026-12-19): per-subagent routing
 #                                for delegate_task -- model routes (a named

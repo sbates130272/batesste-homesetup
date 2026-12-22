@@ -152,11 +152,12 @@ def normalize_profile_override(spec, default_provider):
 def load_live(path):
     """The live config as (text, mapping), or exit without touching it.
 
-    Deliberately not `or {}`. Hermes rewrites this file itself, and on
-    2026-12-20 it set it aside as corrupt five times in half an hour. An
-    apply that read it empty in such a moment would merge the overlays
-    into nothing and write back a config with this repo's keys and no
-    others -- no dashboard login, no platforms.
+    Deliberately not `or {}`. This script is not the only writer: Hermes
+    saves this file itself, and on 2026-12-20 an agent's shell commands
+    left it truncated, and for a while unparseable. An apply that read
+    it empty in such a moment would merge the overlays into nothing and
+    write back a config with this repo's keys and no others -- no
+    dashboard login, no platforms.
     """
     raw = path.read_text()
     try:
