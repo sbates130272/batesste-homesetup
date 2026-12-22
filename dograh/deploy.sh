@@ -34,7 +34,10 @@
 #      A web call's agent asks it, and it asks Hermes. Installed once the
 #      bridge has its token and Hermes has an API key; the Dograh side
 #      (credential, tools, workflow) is ./hermes-voice-provision.py, run
-#      by hand, because it needs a Dograh API key.
+#      by hand, because it needs a Dograh API key;
+#   6. the short address of the voice line: a unit that hands out the one
+#      page that script writes, and a fourth serve entry, :443, so that
+#      https://dograh.fold-leaffish.ts.net/ opens the voice agent.
 #
 # 1 and 2 are the web endpoint: a browser on the tailnet talks to a Dograh
 # agent, and nothing below is needed for that -- no Dograh API key, no
@@ -62,6 +65,11 @@ VOICE_UNIT=batesste-dograh-hermes-voice.service
 VOICE_STUB_UNIT=batesste-dograh-hermes-voice-stub.service
 VOICE_LIB="${HOME}/.local/lib/batesste-dograh"
 VOICE_SCRIPT=hermes-voice-bridge.py
+# The short address: one page, written by hermes-voice-provision.py, handed
+# out on loopback by its own unit and carried into the tailnet on :443.
+LINE_UNIT=batesste-dograh-voice-line.service
+LINE_PAGE="${HOME}/.local/share/batesste-dograh/voice-line/index.html"
+LINE_PORT=3011
 # Compose defaults to the placeholder registry "dograhai"; the real images
 # live under ghcr.io/dograh-hq.
 export REGISTRY="${REGISTRY:-ghcr.io/dograh-hq}"
@@ -141,7 +149,7 @@ fi
 # it -- including a stack that is only partly up, which is exactly when a
 # re-run is wanted.
 STACK_PORTS="$(docker compose ps --format '{{.Ports}}' 2>/dev/null || true)"
-for p in 3010 8000 19000 19001; do
+for p in 3010 8000 19000 19001 "${LINE_PORT}"; do
     # Only a listener that a bind to 127.0.0.1 would collide with counts.
     # tailscaled listens on these same ports on the tailnet address for
     # its serve entries whether or not the stack is up, and that is not
@@ -150,6 +158,8 @@ for p in 3010 8000 19000 19001; do
             | grep -qE '^(127\.0\.0\.1|0\.0\.0\.0|\*):'; then
         if grep -q "127.0.0.1:${p}->" <<<"${STACK_PORTS}"; then
             echo "    port ${p}: held by this stack"
+        elif [[ "${p}" == "${LINE_PORT}" ]] && systemctl --user is-active --quiet "${LINE_UNIT}" 2>/dev/null; then
+            echo "    port ${p}: held by ${LINE_UNIT}"
         else
             echo "    Error: port ${p} is busy and no container of this stack publishes it:" >&2
             ss -tlnp "sport = :${p}" 2>/dev/null | sed 's/^/        /' >&2 || true
@@ -300,6 +310,7 @@ fi
 # (--check-config prints the reason and nothing secret), so this script
 # never looks inside a secrets file.
 VOICE_STATE="skipped"
+LINE_STATE="skipped"
 if $SKIP_HERMES; then
     echo "==> Hermes voice bridge: skipped (--skip-hermes)"
 elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
@@ -344,6 +355,33 @@ elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
         fi
     fi
     run systemctl --user enable --now "${VOICE_UNIT}"
+    # The short address. Only once the page exists: the provisioning
+    # script writes it, with the voice agent's own address in it.
+    if [[ -f "${LINE_PAGE}" ]]; then
+        if [[ -f "${UNIT_DIR}/${LINE_UNIT}" ]] && cmp -s "systemd/${LINE_UNIT}" "${UNIT_DIR}/${LINE_UNIT}"; then
+            echo "    ${LINE_UNIT} (unchanged)"
+        else
+            echo "    ${LINE_UNIT}"
+            run install -m 0644 "systemd/${LINE_UNIT}" "${UNIT_DIR}/${LINE_UNIT}"
+            run systemctl --user daemon-reload
+            if systemctl --user is-active --quiet "${LINE_UNIT}" 2>/dev/null; then
+                run systemctl --user restart "${LINE_UNIT}"
+            fi
+        fi
+        run systemctl --user enable --now "${LINE_UNIT}"
+        if grep -q "\"tcp:443\": \"http://127.0.0.1:${LINE_PORT}\"" <<<"${svc_dograh}"; then
+            echo "    :443 (present)"
+        else
+            echo "    :443: creating"
+            if ! run tailscale serve --service=svc:dograh --https=443 "http://127.0.0.1:${LINE_PORT}"; then
+                echo "    :443: FAILED (see the serve entries above for why)"
+                SERVE_OK=false
+            fi
+        fi
+        LINE_STATE="ready"
+    else
+        echo "    short address: not set up yet; ./hermes-voice-provision.py writes its page"
+    fi
 else
     VOICE_STATE="not ready"
     if [[ -f "${UNIT_DIR}/${VOICE_UNIT}" ]]; then
@@ -406,6 +444,17 @@ if [[ "${VOICE_STATE}" == "ready" ]]; then
     fi
 fi
 
+if [[ "${LINE_STATE}" == "ready" ]]; then
+    # The short address, the way a browser asks for it: it has to hand
+    # out the page that leads to a workflow.
+    if curl -s -m 10 "https://dograh.fold-leaffish.ts.net/" | grep -q 'fold-leaffish.ts.net:3010/workflow/'; then
+        echo "    https://dograh.fold-leaffish.ts.net/: leads to the voice agent"
+    else
+        echo "    https://dograh.fold-leaffish.ts.net/: does not lead to the voice agent"
+        STATUS=1
+    fi
+fi
+
 # The loopback checks above pass with the tailnet path broken. This is
 # the path a browser actually takes, WebSocket upgrade included.
 if ! $SERVE_OK; then
@@ -430,6 +479,9 @@ case "${VOICE_STATE}" in
     ready)
         echo "    Voice line to Hermes: the bridge is running. Its Dograh side (credential,"
         echo "    tools, workflow) is ./hermes-voice-provision.py, when that changes."
+        if [[ "${LINE_STATE}" == "ready" ]]; then
+            echo "    Call it at https://dograh.fold-leaffish.ts.net/"
+        fi
         ;;
     "not ready")
         echo "    Voice line to Hermes: the bridge cannot start (see above). Then"

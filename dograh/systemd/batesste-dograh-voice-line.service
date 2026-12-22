@@ -1,0 +1,25 @@
+# The short address of the voice line: https://dograh.fold-leaffish.ts.net/
+# (no port, no path). tailscale serve hands that address to this, and
+# this hands out one page, written by hermes-voice-provision.py, that
+# sends the browser on to the voice agent's own page in the Dograh UI.
+# Dograh's page for an agent is always /workflow/<number>; this is what
+# keeps the number out of what has to be typed or remembered.
+#
+# Python's own file server, on loopback, over a directory that holds that
+# one page: tailscale serve will not hand out a file itself unless it is
+# run as root, and nothing in this folder needs root. Installed by
+# dograh/deploy.sh -- this repo is the source of truth.
+[Unit]
+Description=Short address of the Hermes voice line (one page on 127.0.0.1:3011)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m http.server --bind 127.0.0.1 --directory %h/.local/share/batesste-dograh/voice-line 3011
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target

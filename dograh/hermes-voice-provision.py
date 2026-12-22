@@ -20,6 +20,10 @@ and prints neither: BRIDGE_TOKEN (hermes-voice-bridge.py --init-secrets
 writes it) and DOGRAH_API_KEY (create one in the Dograh UI under API keys
 and add the line DOGRAH_API_KEY=... by hand).
 
+It also writes the one-line page behind the short address,
+https://dograh.fold-leaffish.ts.net/, which sends a browser on to the
+workflow's own page (deploy.sh has tailscale serve hand it out).
+
 Everything is found again by name, so a second run updates what the first
 made and does not make another. The tool names are this script's own: the
 hermes-talk phone setup has a hermes_result of its own, which this must
@@ -38,6 +42,7 @@ Usage:
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 import urllib.error
@@ -48,6 +53,16 @@ SECRETS = Path.home() / ".config" / "batesste-dograh" / "hermes-voice.secrets"
 API = "http://127.0.0.1:8000"
 BRIDGE = "http://172.17.0.1:8790"
 UI = "https://dograh.fold-leaffish.ts.net:3010"
+# The short address: the stack's own tailnet name with no port and no
+# path. deploy.sh has tailscale serve hand out the page written here,
+# which sends the browser on to the workflow's own page. Dograh's page for
+# a workflow is always /workflow/<number>; this is how that number stays
+# out of what the owner types.
+SHORT = "https://dograh.fold-leaffish.ts.net/"
+LANDING = Path.home() / ".local" / "share" / "batesste-dograh" / "voice-line" / "index.html"
+WORKFLOW_NAME = "snoc-hermes-voice-agent"
+# What this script called the workflow at first: found and renamed in place.
+FORMER_WORKFLOW_NAMES = ("hermes-voice-test",)
 CREDENTIAL_NAME = "hermes-voice-bridge"
 # Under the 180 s Dograh allows a tool call, over the bridge's own 150 s wait.
 TOOL_TIMEOUT_MS = 165000
@@ -252,7 +267,7 @@ def main():
     parser.add_argument("--api", default=API, help="Dograh API, as seen from this host")
     parser.add_argument("--bridge", default=BRIDGE,
                         help="the bridge, as seen from the Dograh API container")
-    parser.add_argument("--name", default="hermes-voice-test", help="workflow name")
+    parser.add_argument("--name", default=WORKFLOW_NAME, help="workflow name")
     parser.add_argument("--credential-name", default=CREDENTIAL_NAME,
                         help="name of the credential in Dograh. Dograh keeps the name "
                              "of a deleted credential, so a new name is the way on "
@@ -328,8 +343,11 @@ def main():
     # The workflow is found by name every time. An id kept from an earlier
     # run can point at nothing, or at another workflow, once the database
     # has been restored or replaced.
-    named = [w for w in rows(dograh.request("GET", "/api/v1/workflow/fetch"), "workflows")
-             if w.get("name") == args.name and w.get("status") != "archived"]
+    active = [w for w in rows(dograh.request("GET", "/api/v1/workflow/fetch"), "workflows")
+              if w.get("status") != "archived"]
+    named = [w for w in active if w.get("name") == args.name]
+    if not named and args.name == WORKFLOW_NAME:
+        named = [w for w in active if w.get("name") in FORMER_WORKFLOW_NAMES]
     if len(named) > 1:
         sys.exit(f"workflow {args.name}: Dograh has {len(named)} by that name "
                  f"(ids {', '.join(str(w.get('id')) for w in named)}); archive all but "
@@ -350,13 +368,31 @@ def main():
                               {"name": args.name, "workflow_definition": definition})
         workflow_id = made["id"]
         print(f"workflow {args.name}: created as {workflow_id}")
+    was = named[0].get("name") if named else args.name
     dograh.request("PUT", f"/api/v1/workflow/{workflow_id}",
-                   {"workflow_definition": definition,
+                   {"name": args.name, "workflow_definition": definition,
                     "workflow_configurations": configurations})
     dograh.request("POST", f"/api/v1/workflow/{workflow_id}/publish",
-                   {"version_name": "voice bridge test",
+                   {"version_name": "voice line to Hermes",
                     "change_description": "One node: pass the caller's words to the bridge."})
-    print(f"workflow {args.name}: published as {workflow_id}")
+    print(f"workflow {args.name}: published as {workflow_id}"
+          + (f" (was {was})" if was != args.name else ""))
+
+    page = f"{UI}/workflow/{workflow_id}"
+    served = False
+    if args.name == WORKFLOW_NAME:
+        # Only the voice line itself owns the short address; a trial
+        # workflow under another name does not take it over.
+        LANDING.parent.mkdir(parents=True, exist_ok=True)
+        LANDING.write_text(
+            "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Hermes voice line</title>\n"
+            f"<meta http-equiv=\"refresh\" content=\"0; url={page}\">\n"
+            f"<p>Opening the <a href=\"{page}\">Hermes voice line</a>.</p>\n")
+        print(f"short address: {LANDING} now sends {SHORT} to {page}")
+        served = subprocess.run(["systemctl", "--user", "is-active", "--quiet",
+                                 "batesste-dograh-voice-line.service"], check=False).returncode == 0
+        if not served:
+            print("    nothing hands that page out yet: run ./deploy.sh once more")
 
     if args.test_tools:
         # Dograh's own "test this tool" route: it builds the request the
@@ -382,7 +418,8 @@ def main():
                   f"state {data.get('state')!r}, say {data.get('say')!r}"
                   + (f", error {result.get('error')!r}" if result.get("error") else ""))
 
-    print(f"open {UI}/workflow/{workflow_id} and start a web call")
+    print(f"open {SHORT if args.name == WORKFLOW_NAME and served else page} "
+          f"and start a web call")
     return 0
 
 
