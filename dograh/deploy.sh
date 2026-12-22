@@ -3,8 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Deploy the version-controlled Dograh voice-agent stack on snoc-beelink and
-# wire the hermes-talk Phone mode to it.
+# Deploy the version-controlled Dograh voice-agent stack on snoc-beelink,
+# the bridge that lets a web call ask Hermes, and the hermes-talk Phone
+# mode wiring.
 #
 # Same philosophy as ../hermes/deploy.sh: this does not manage the Docker
 # install or the Hermes install. It re-asserts the decisions that live in
@@ -28,9 +29,17 @@
 #      from containers on 2026-12-21, and the unit's own comment says what
 #      else can reach it).
 #
+#   5. the voice bridge (hermes-voice-bridge.py): a user-level systemd
+#      unit and the script it runs, copied to ~/.local/lib/batesste-dograh.
+#      A web call's agent asks it, and it asks Hermes. Installed once the
+#      bridge has its token and Hermes has an API key; the Dograh side
+#      (credential, tools, workflow) is ./hermes-voice-provision.py, run
+#      by hand, because it needs a Dograh API key.
+#
 # 1 and 2 are the web endpoint: a browser on the tailnet talks to a Dograh
 # agent, and nothing below is needed for that -- no Dograh API key, no
-# carrier. 3 and 4 are Phone mode, where Hermes places a call through
+# carrier. 5 is what makes that agent a line to Hermes. 3 and 4 are Phone
+# mode, where Hermes places a call through
 # Dograh. The units in 4 are installed only once `hermes talk phone setup`
 # has switched Phone mode on: until then the bridge exits at once ("Phone
 # mode is off"), and a unit installed early would restart every five
@@ -49,6 +58,10 @@ HERMES_BIN="${HERMES_HOME}/hermes-agent/.hermes/bin/hermes"
 [[ -x "${HERMES_BIN}" ]] || HERMES_BIN="$(command -v hermes || true)"
 UNIT_DIR="${HOME}/.config/systemd/user"
 UNITS=(batesste-dograh-phone-bridge.service batesste-dograh-phone-forward.service)
+VOICE_UNIT=batesste-dograh-hermes-voice.service
+VOICE_STUB_UNIT=batesste-dograh-hermes-voice-stub.service
+VOICE_LIB="${HOME}/.local/lib/batesste-dograh"
+VOICE_SCRIPT=hermes-voice-bridge.py
 # Compose defaults to the placeholder registry "dograhai"; the real images
 # live under ghcr.io/dograh-hq.
 export REGISTRY="${REGISTRY:-ghcr.io/dograh-hq}"
@@ -58,13 +71,16 @@ usage() {
 Usage: $(basename "$0") [--dry-run] [--pull] [--skip-hermes] [-h]
 
 Deploy the Dograh stack from this repo, assert its tailscale serve
-entries, and wire hermes-talk Phone mode to it. Idempotent; run it after a hermes update or a vendor compose refresh.
+entries, install the bridge that lets a web call ask Hermes, and wire
+hermes-talk Phone mode to the stack. Idempotent; run it after a hermes
+update or a vendor compose refresh.
 
 Options:
   --dry-run     Show what would change without writing anything.
   --pull        docker compose pull first (updates :latest images). Off by
                 default so a deploy never swaps a working stack unexpectedly.
-  --skip-hermes Deploy the stack only; skip all hermes-touching phases.
+  --skip-hermes Deploy the stack only; skip all hermes-touching phases,
+                the voice bridge included.
   -h, --help    Show this help message.
 EOF
     exit "${1:-0}"
@@ -278,6 +294,66 @@ else
     fi
 fi
 
+# ------------------------------------------------------- hermes voice bridge
+# Outside the Phone-mode branch: a web call needs no carrier and no
+# hermes-talk. The bridge decides for itself whether it could start
+# (--check-config prints the reason and nothing secret), so this script
+# never looks inside a secrets file.
+VOICE_STATE="skipped"
+if $SKIP_HERMES; then
+    echo "==> Hermes voice bridge: skipped (--skip-hermes)"
+elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
+    echo "==> Hermes voice bridge"
+    VOICE_STATE="ready"
+    VOICE_CHANGED=false
+    run mkdir -p "${VOICE_LIB}" "${UNIT_DIR}"
+    if [[ -f "${VOICE_LIB}/${VOICE_SCRIPT}" ]] && cmp -s "${VOICE_SCRIPT}" "${VOICE_LIB}/${VOICE_SCRIPT}"; then
+        echo "    ${VOICE_SCRIPT} (unchanged)"
+    else
+        echo "    ${VOICE_SCRIPT} -> ${VOICE_LIB}"
+        run install -m 0755 "${VOICE_SCRIPT}" "${VOICE_LIB}/${VOICE_SCRIPT}"
+        VOICE_CHANGED=true
+    fi
+    if [[ -f "${UNIT_DIR}/${VOICE_UNIT}" ]] && cmp -s "systemd/${VOICE_UNIT}" "${UNIT_DIR}/${VOICE_UNIT}"; then
+        echo "    ${VOICE_UNIT} (unchanged)"
+    else
+        echo "    ${VOICE_UNIT}"
+        run install -m 0644 "systemd/${VOICE_UNIT}" "${UNIT_DIR}/${VOICE_UNIT}"
+        run systemctl --user daemon-reload
+        VOICE_CHANGED=true
+    fi
+    # A stub left running from a trial holds the bridge's port.
+    if systemctl --user is-active --quiet "${VOICE_STUB_UNIT}" 2>/dev/null; then
+        echo "    stopping the stub bridge left from a trial"
+        run systemctl --user stop "${VOICE_STUB_UNIT}"
+    fi
+    # A restart is only for a change, and only if it was running: enable
+    # --now starts one that was not. And not while a question is with
+    # Hermes: the bridge's memory of it would go, the caller would ask
+    # again, and Hermes would do it a second time.
+    if $VOICE_CHANGED && systemctl --user is-active --quiet "${VOICE_UNIT}" 2>/dev/null; then
+        in_flight="$(curl -s --noproxy '*' -m 5 http://172.17.0.1:8790/healthz 2>/dev/null \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin).get("in_flight", 0))' 2>/dev/null || echo 0)"
+        if [[ "${in_flight}" != "0" ]]; then
+            echo "    NOT restarted: ${in_flight} question(s) with Hermes right now."
+            echo "    The new bridge is installed and not yet running; run this again"
+            echo "    when the call is over."
+            VOICE_STATE="restart pending"
+        else
+            run systemctl --user restart "${VOICE_UNIT}"
+        fi
+    fi
+    run systemctl --user enable --now "${VOICE_UNIT}"
+else
+    VOICE_STATE="not ready"
+    if [[ -f "${UNIT_DIR}/${VOICE_UNIT}" ]]; then
+        echo "==> Hermes voice bridge: installed, but it cannot start"
+    else
+        echo "==> Hermes voice bridge: not installed"
+    fi
+    echo "    ${why}"
+fi
+
 # ------------------------------------------------------------------ verify
 if $DRY_RUN; then
     echo "==> Dry run complete. Nothing was written."
@@ -306,6 +382,30 @@ for u in "${UNITS[@]}"; do
     [[ "${state}" == "active" ]] || STATUS=1
 done
 
+# Whenever the unit is installed, whether or not this run touched it: a
+# bridge that lost its token or its key since is a dead voice line.
+if [[ -f "${UNIT_DIR}/${VOICE_UNIT}" ]]; then
+    sleep 2
+    state="$(systemctl --user is-active "${VOICE_UNIT}" 2>/dev/null || true)"
+    echo "    ${VOICE_UNIT}: ${state}"
+    [[ "${state}" == "active" ]] || STATUS=1
+fi
+if [[ "${VOICE_STATE}" == "restart pending" ]]; then
+    echo "    ${VOICE_UNIT}: still the previous bridge (see above)"
+    STATUS=1
+fi
+if [[ "${VOICE_STATE}" == "ready" ]]; then
+    # In live mode, reachable from the container, and Hermes takes its
+    # key. No question is put to Hermes here.
+    if ! BRIDGE_SCRIPT="${VOICE_LIB}/${VOICE_SCRIPT}" "${SCRIPT_DIR}/hermes-voice-smoke.sh" | sed 's/^/    /'; then
+        STATUS=1
+    fi
+    if ! curl -s --noproxy '*' -m 5 http://172.17.0.1:8790/healthz | grep -q '"mode": "live"'; then
+        echo "    the bridge on 172.17.0.1:8790 is not the live one"
+        STATUS=1
+    fi
+fi
+
 # The loopback checks above pass with the tailnet path broken. This is
 # the path a browser actually takes, WebSocket upgrade included.
 if ! $SERVE_OK; then
@@ -321,10 +421,21 @@ if [[ ${STATUS} -ne 0 ]]; then
     echo "==> Deploy finished with failures. Check:"
     echo "    docker compose logs api --tail 50"
     echo "    journalctl --user -u batesste-dograh-phone-bridge -n 50"
+    echo "    journalctl --user -u batesste-dograh-hermes-voice -n 50"
     exit 1
 fi
 
 echo "==> Done. Web voice: https://dograh.fold-leaffish.ts.net:3010 (tailnet only)"
+case "${VOICE_STATE}" in
+    ready)
+        echo "    Voice line to Hermes: the bridge is running. Its Dograh side (credential,"
+        echo "    tools, workflow) is ./hermes-voice-provision.py, when that changes."
+        ;;
+    "not ready")
+        echo "    Voice line to Hermes: the bridge cannot start (see above). Then"
+        echo "    re-run this script, and ./hermes-voice-provision.py for the Dograh side."
+        ;;
+esac
 case "${PHONE_STATE}" in
     ready)
         echo "    Phone mode: bridge and forward units running."

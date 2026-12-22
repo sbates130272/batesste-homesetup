@@ -39,6 +39,7 @@ Usage:
 import argparse
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -71,15 +72,19 @@ PROMPT = (
     f"If state is pending, say nothing and call {RESULT}; do that again "
     "each time state is still pending. "
     f"If state is busy, say the text in say and then call {RESULT}. "
-    "If a tool result has no data.say, say that Hermes could not be reached. "
+    "If state is echo, the microphone picked up your own voice: say the "
+    "text in say if there is any, and nothing more, and wait for the caller. "
+    "If a tool result has no data object at all, say that Hermes could not "
+    "be reached. "
     "Anything you say that is not from a tool result is one short sentence."
 )
 GREETING = "Hermes voice line. What do you need?"
 
 
 def spoken(start, delayed):
-    """Tool messages: one spoken at once, the rest at the given seconds."""
-    return ([{"type": "text", "event": "start", "text": start}]
+    """Tool messages: one spoken at once (if any), the rest at the given
+    seconds."""
+    return (([{"type": "text", "event": "start", "text": start}] if start else [])
             + [{"type": "text", "event": "delayed", "after_ms": seconds * 1000, "text": text}
                for seconds, text in delayed])
 
@@ -135,7 +140,10 @@ def tools(bridge, credential_uuid):
                     "preset_parameters": run_id,
                     "body_template": {"run_id": "{{run_id}}"},
                 },
-                "messages": spoken("Hermes is still working. One moment.", [
+                # Nothing at once: when the answer is already there, the
+                # caller should hear it, not "still working" and then it.
+                "messages": spoken(None, [
+                    (4, "Hermes is still working. One moment."),
                     (30, "Still waiting on Hermes."),
                     (75, "Still going."),
                     (120, "Hermes is taking a long time over this one."),
@@ -156,7 +164,11 @@ def workflow(tool_uuids):
                 "greeting_type": "text",
                 "greeting": GREETING,
                 "allow_greeting_interrupt": False,
-                "allow_interrupt": True,
+                # Off: Dograh then mutes the caller while an answer is
+                # read out. With the speaker on, the answer would
+                # otherwise come back through the microphone as the next
+                # question, and that question goes to an agent with tools.
+                "allow_interrupt": False,
                 "add_global_prompt": False,
                 "prompt": PROMPT,
                 "tool_uuids": tool_uuids,
@@ -169,7 +181,14 @@ def workflow(tool_uuids):
 # The longest call Dograh allows, and no hanging up on a caller who is
 # quiet: after the greeting it would otherwise end the call within seconds
 # of silence, and a caller waiting on Hermes is silent by design.
-CONFIGURATIONS = {"max_call_duration": 1200, "max_user_idle_timeout": 0}
+#
+# When the caller's turn ends. Dograh's default ends it 0.6 s after speech
+# stops, which cuts a long question at the first pause for thought and
+# sends the half that was said. The turn analyzer listens for whether the
+# sentence sounds finished: it ends the turn at once when it does, and
+# otherwise waits for this many seconds of silence.
+CONFIGURATIONS = {"max_call_duration": 1200, "max_user_idle_timeout": 0,
+                  "turn_stop_strategy": "turn_analyzer", "smart_turn_stop_secs": 3.0}
 
 
 def read_secret(name):
@@ -188,7 +207,7 @@ class Dograh:
         self.base, self.key = base.rstrip("/"), key
         self.secrets = [s for s in (key, *secrets) if s]
 
-    def request(self, method, path, body=None, allow=()):
+    def request(self, method, path, body=None, allow=(), timeout=30):
         """The decoded reply. A status in ALLOW is returned as (status,
         detail) for the caller to deal with; any other failure ends the
         run with one line. An error body can echo the request, so the
@@ -197,7 +216,7 @@ class Dograh:
         req = urllib.request.Request(self.base + path, data=data, method=method, headers={
             "X-API-Key": self.key, "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 raw = response.read()
             return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
@@ -344,10 +363,18 @@ def main():
         # way a call would and reports what came back. The first is
         # answered; the second then has nothing left to wait for, and
         # "failed" with that as its text is the right reply.
-        samples = {ASK: {"message": "Please wait 2 seconds."}, RESULT: {}}
+        # The sentence costs a stub nothing and a live bridge one small
+        # Hermes turn, which can take a minute or two: hence the timeout,
+        # over the tool's own.
+        samples = {ASK: {"message": "This is a test of the voice line. Reply with the "
+                                    "one word ready."}, RESULT: {}}
+        # A call id of its own each time: the bridge counts a call's
+        # twenty minutes from the first it hears of that id.
+        call_id = "tool-test-%d" % time.time()
         for name, uuid in zip(samples, tool_uuids):
             result = dograh.request("POST", f"/api/v1/tools/{uuid}/test", {
-                "llm_params": samples[name], "preset_params": {"run_id": "tool-test"}})
+                "llm_params": samples[name], "preset_params": {"run_id": call_id}},
+                timeout=TOOL_TIMEOUT_MS // 1000 + 15)
             data = result.get("data") if isinstance(result.get("data"), dict) else {}
             print(f"tool {name}: {result.get('request_method')} {result.get('request_url')} "
                   f"-> HTTP {result.get('status_code')} in {result.get('duration_ms')} ms, "

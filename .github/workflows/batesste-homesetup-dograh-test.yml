@@ -1,0 +1,29 @@
+name: batesste-homesetup
+on:
+  pull_request:
+    paths:
+      - 'dograh/**'
+
+jobs:
+  dograh-test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+        working-directory: ./dograh
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+
+      - name: Lint the shell scripts
+        run: |
+          shellcheck -S warning ./*.sh tests/*.sh
+
+      # The voice bridge only ever runs for real on snoc-beelink, between
+      # a Dograh container and Hermes, holding the key to Hermes. This
+      # runs it in-process against a stand-in for Hermes' API server:
+      # what it sends, what it says for every way a turn can end, and
+      # what it refuses.
+      - name: Run the voice bridge against a stand-in for Hermes
+        run: |
+          ./tests/run.sh

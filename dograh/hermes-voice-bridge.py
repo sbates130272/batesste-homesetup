@@ -19,68 +19,119 @@ again, which is what the two endpoints here are for:
   GET  /healthz No token needed. Says which mode is running.
 
 Both POSTs need "Authorization: Bearer <BRIDGE_TOKEN>" and answer with
-{"state": ..., "say": "..."}; "say" is always something to read out.
+{"state": ..., "say": "..."}:
 
-  answered  "say" is Hermes' answer.
+  answered  "say" is Hermes' answer, made fit to read aloud.
   pending   Hermes is still working; ask /result.
   busy      /turn only: a different question came in while one is still
             running. It was NOT passed on; "say" tells the caller so.
+  echo      /turn only: the "question" is the bridge's own voice coming
+            back through the caller's microphone. Not passed on; "say"
+            is one short sentence the first time and empty straight
+            after, so that the sentence does not become the next echo.
   failed    there is no answer: "say" gives the reason.
 
 One call has one question at a time. A /turn that repeats the question in
 progress waits on it, and one that repeats a question whose answer was
-never collected gets that answer; neither asks Hermes twice. An answer is
-handed over once: it goes to the requests already waiting for it, and
-after that /result says there is nothing waiting, so an old answer is
-never read out as a new one.
+never collected gets that answer (in live mode only while it is fresh);
+neither asks Hermes twice. An answer is handed over once: it goes to the
+requests already waiting for it, and after that /result says there is
+nothing waiting, so an old answer is never read out as a new one.
 
 The call id is put into the request by Dograh itself, not by the model, so
 a question is found again by the call it belongs to and the model never
 has to copy an id.
 
-ONLY --stub WORKS SO FAR. In stub mode nothing is sent to Hermes: the
-bridge waits for the time named in the message and returns a sentence
-with a code word in it. The time has to come with its unit -- "wait 60
-seconds", "wait two minutes" -- and a message with no such time is
-answered at once; the longest wait is 600 seconds. That is the experiment
-the design rests on -- whether the front model calls the tool every time
-with the caller's words intact, sits through a long wait, and reads the
-answer back unchanged -- and it has to pass before this is given the key
-to Hermes. It passed on 2026-12-21 for waits of 10, 60, 150 and 200
-seconds, once each, with Dograh's default model answering the call. Those
-calls were served by this file as it stood earlier that evening; what
-changed afterwards (what is logged, the test for this host's own
-addresses, the limits on a slow client) has been through the smoke test
-and a scripted long wait, not another call.
+Live mode (--live)
 
-Running the trial
+A question becomes one request to Hermes' own API on this host:
 
-  ./hermes-voice-bridge.py --init-secrets
+  POST http://127.0.0.1:8642/v1/chat/completions      (not streaming)
+  X-Hermes-Session-Id: voice-<date>-<call id>         one session per call
+  Idempotency-Key: <one per question>
+
+with a system message that asks for an answer fit for the ear. The
+session header gives the call its memory: Hermes takes the last message
+as the question and the history from the session. The key makes a retry
+safe: Hermes joins the turn already running for that key, or replays its
+result, and never runs a question twice. A question repeated by the
+caller after the bridge gave up on it (timed out, Hermes down) is sent
+under the same key for the same reason. The keys are kept in memory: a
+question still running in Hermes when the bridge is restarted is a new
+question if it is asked again, which is why deploy.sh will not restart a
+bridge that is waiting on Hermes.
+
+Hermes sends nothing until the turn ends, so the limit is the bridge's:
+TURN_DEADLINE seconds a question, and never past the 20 minutes Dograh
+allows a call. A turn the bridge stops waiting for carries on in Hermes,
+and so does one whose caller hung up; the full answer is in the Hermes
+session either way. Nobody can stop a question once it is asked.
+
+What comes back is cleaned before it is read out (spoken()): no markdown,
+code, links, tables or pictographs, one line, at most MAX_SAY characters.
+A failure is a sentence too; they are the constants below.
+
+The key to Hermes is the API_SERVER_KEY line of ~/.hermes/.env, read at
+start and again if Hermes refuses it. It is never logged and never
+copied. That key is as strong as Hermes. By the owner's decision the
+voice line reaches the default agent with the tools it has in chat, the
+shell and file edits included, and nobody approves anything on a call.
+Hermes runs a flagged command if its permanent approvals list covers it
+and refuses any other at once; its code-execution tool is refused on
+every turn nobody attends, whatever that list says, unless
+approvals.unattended_mode is changed in Hermes. What a voice turn may do
+is therefore decided in Hermes (that list, that setting, and the toolset
+of its API route), not here. What is here is the
+token, the peer check, the note that tells Hermes to change nothing it
+was not clearly asked to change, and the refusal of what can be told to
+be an echo before Hermes sees it.
+
+Live mode logs no words, only lengths, states, times and the session id:
+the Hermes session holds the transcript. --log-text adds the first 200
+characters of each question and answer, for a trial.
+
+Stub mode (--stub)
+
+Nothing is sent to Hermes: the bridge waits for the time named in the
+message and returns a sentence with a code word in it. The time has to
+come with its unit -- "wait 60 seconds", "wait two minutes" -- and a
+message with no such time is answered at once; the longest wait is 600
+seconds. That is the experiment the design rests on -- whether the front
+model calls the tool every time with the caller's words intact, sits
+through a long wait, and reads the answer back unchanged. It passed on
+2026-12-21 for waits of 10, 60, 150 and 200 seconds, once each, with
+Dograh's default model answering the call.
+
+Running a stub trial
+
+The live bridge is the unit batesste-dograh-hermes-voice, installed by
+deploy.sh. A stub trial borrows its port:
+
+  systemctl --user stop batesste-dograh-hermes-voice
   systemd-run --user --collect --unit batesste-dograh-hermes-voice-stub \
       "$PWD/hermes-voice-bridge.py" --stub
   systemctl --user status batesste-dograh-hermes-voice-stub
   ./hermes-voice-smoke.sh              # the bridge, from inside the container
-  ./hermes-voice-provision.py          # credential, tools and workflow in Dograh
   journalctl --user -u batesste-dograh-hermes-voice-stub -f
+  ...
+  systemctl --user stop batesste-dograh-hermes-voice-stub
+  systemctl --user start batesste-dograh-hermes-voice
 
 systemd-run reports success even when the bridge exits at once, which is
-why the status line is there. The unit is a transient one: it is gone
-after a reboot. The bridge reads
-the token once, at start, so restart the unit after the secrets file
-changes and run the provisioning again. Then open the workflow in the
-Dograh UI and start a web call:
+why the status line is there. The bridge reads the token once, at start,
+so restart it after the secrets file changes and run
+./hermes-voice-provision.py again. Then open the workflow in the Dograh
+UI and start a web call:
 
   - Call from a device whose browser can exchange UDP with this server: a
     tailnet device, with the microphone allowed before the call starts. A
     call that ends within five seconds with no greeting, and
     `audio_output_write_failed` / `call status: system_cancelled` in the
     Dograh log, never had a media path. It says nothing about the model.
-  - Wear headphones. Through speakers the agent hears its own voice and
-    passes it on as a new question.
-  - Say each request in one breath and then stay quiet until the answer
-    has been read out. Dograh ends a turn after 0.6 s of silence, mutes
-    the caller while a tool call is in flight and discards what is said
-    then, and lets two recognised words interrupt an answer.
+  - Say each request and then stay quiet until the answer has been read
+    out. The turn ends when the sentence sounds finished, or after three
+    seconds of silence. The caller is muted while a tool call is in
+    flight and while an answer is read; what is said then is lost.
   - A wait under 150 s finishes inside one tool call; a longer one comes
     back "pending" and goes through hermes_voice_result. At exactly 150 s
     either can happen, so use 140 and 200. One call is cut at 20 minutes.
@@ -104,41 +155,62 @@ at all is in Dograh's log:
 call and exactly what the model passed. A `chat/completions` line after
 the caller spoke, followed by `audio/speech` with no tool line between
 them, is the model answering by itself. (Leave the `ws/signaling` lines
-filtered out: they carry the browser's session token.)
+filtered out: they carry the browser's session token. Dograh's log holds
+the caller's words in the `Arguments:` lines whatever this bridge logs.)
+
+Who can connect
 
 It listens on the Docker bridge address (172.17.0.1) and takes connections
-only from Docker's own address ranges and from this host (--allow). The
-address alone does not keep the LAN out: Linux accepts a packet for any
-of its addresses on any interface, so a LAN machine that routes
-172.17.0.1 here would reach the socket. The peer check refuses it, and
-the token is the guard all the same.
+only from this host and from the Docker network named with
+--allow-network (or the ranges given with --allow; by default all of
+Docker's own). The address alone does not keep the LAN out: Linux accepts
+a packet for any of its addresses on any interface, so a LAN machine that
+routes 172.17.0.1 here would reach the socket. The peer check refuses it,
+and the token is the guard all the same.
 
 Secrets are in ~/.config/batesste-dograh/hermes-voice.secrets (0600), one
 NAME=value per line. --init-secrets creates it with a fresh BRIDGE_TOKEN
 and prints nothing secret.
 
+Exit status 78 means the configuration is wrong (no secrets file, no
+token, no key to Hermes): starting again would not help. Anything else
+that stops the bridge is worth a restart.
+
 Usage:
     ./hermes-voice-bridge.py --init-secrets
-    ./hermes-voice-bridge.py --stub [--bind ADDRESS] [--port PORT] [--allow CIDR ...]
+    ./hermes-voice-bridge.py --live [--hermes URL] [--hermes-env PATH] [--log-text]
+    ./hermes-voice-bridge.py --stub
+    ./hermes-voice-bridge.py --check-config [--live]    # exit 0 or 78, prints nothing secret
+    ./hermes-voice-bridge.py --check-hermes             # is Hermes up, is the key accepted
+  with, for --live and --stub:
+        [--bind ADDRESS] [--port PORT] [--allow CIDR ... | --allow-network NAME]
 """
 
 import argparse
+import difflib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SECRETS = Path.home() / ".config" / "batesste-dograh" / "hermes-voice.secrets"
+HERMES_ENV = Path.home() / ".hermes" / ".env"
+HERMES_URL = "http://127.0.0.1:8642"
 BIND = "172.17.0.1"
 PORT = 8790
+EX_CONFIG = 78
 # Docker's default address pools, which is where the Dograh containers
 # are. This host is always allowed, whichever of its addresses it uses.
 ALLOW = ("172.16.0.0/12",)
@@ -161,6 +233,85 @@ REQUEST_DEADLINE = 30
 MAX_CLIENTS = 32
 STUB_MAX_WAIT = 600
 RUN_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+
+# ---- live mode ----
+# How long the bridge waits for Hermes on one question: /turn and up to
+# two /result calls. Hermes has no wall-clock limit of its own on this
+# route and sends nothing until the turn ends.
+TURN_DEADLINE = 420
+# Dograh ends a call this long after it started, whatever is going on
+# (max_call_duration in hermes-voice-provision.py). A question is given
+# up early enough for the caller to hear that it was.
+CALL_LIMIT = 1200
+# Counted from when the bridge first hears of a call, which is its first
+# question and so some way into it: hence a margin this wide.
+CALL_MARGIN = 90
+RETRY_EVERY = 3      # seconds between attempts while Hermes is not answering
+DOWN_WINDOW = 90     # ... and how long that is put up with: a restart drains first
+BUSY_WINDOW = 30     # the same for "too many turns running"
+QUEUED_RETRY = 5     # Hermes saved the question across a restart; look again
+MIN_HERMES_KEY = 16  # Hermes refuses to start with a shorter one
+MAX_REPLY = 8 * 1024 * 1024   # an answer can carry an inlined picture
+MAX_SAY = 700        # characters read out: about 45 seconds
+MAX_CLEAN = 4000     # of an answer, as much as is looked at to find them
+SAY_RATE = 15        # characters a second, roughly, when read out
+# An answer nobody collected is given to the same question asked again only
+# this soon after it was ready. Later, "is it finished?" deserves a new look.
+FRESH_FOR = 60
+# The answer coming back through the microphone: a "question" that holds
+# most of what was just said, or the end of it, while it is being read
+# out and for this long after.
+ECHO_AFTER = 20
+ECHO_MIN_WORDS = 4
+ECHO_SHARE = 0.6     # of the answer's words found in the message, in order
+ECHO_TAIL = 0.7      # of the message's words that are the answer's last words
+
+VOICE_NOTE = (
+    "This message comes from the voice line. The owner is on a call: a speech "
+    "recogniser wrote down what they said, and your reply will be read aloud. The "
+    "transcript may contain mis-hearings; go by the most likely meaning. If it makes "
+    "no sense as a request, or it is your own last reply coming back, say so in one "
+    "sentence and do nothing else. Reply in plain spoken sentences and start with the "
+    "answer: two or three short sentences, more only if asked, never over a hundred "
+    "words. No markdown, lists, tables, code, emoji, URLs or file paths. Say each "
+    "number once, the way a person would say it. Finish the work in this turn. Do not "
+    "start background work or hand anything off to finish later: only this reply "
+    "reaches the caller. Nobody can approve a command during a call. If one is "
+    "refused, do not try another way; say what was refused and that it needs the "
+    "chat. Change nothing (files, services, schedules, messages) unless the caller "
+    "clearly asked for that change, and if a request to change or remove something "
+    "could have been misheard, ask the caller to say it again before doing it. Never "
+    "say something was done before it was. If the full answer is long, give the gist "
+    "and say the details are in this session."
+)
+
+# What the caller hears when there is no answer.
+HERMES_DOWN = ("Hermes is not answering right now. If you ask again, use the same "
+               "words, so that it is not done twice.")
+KEY_REFUSED = "Hermes refused the voice line's key. That has to be fixed on the server."
+TURN_FAILED = "Hermes ran into a problem and did not finish that."
+TIMED_OUT = ("Hermes is taking too long, so I have stopped waiting. If it finishes, "
+             "the answer will be in the Hermes session.")
+HERMES_BUSY = "Hermes has too much running right now. Try again in a minute."
+STUCK = "This call's Hermes session is stuck. Hang up and call again."
+STOPPED = "Hermes was stopped before it finished that."
+NOTHING = "Hermes finished without saying anything."
+NOT_FOR_THE_EAR = ("Hermes answered with something that cannot be read aloud, such as "
+                   "code or a picture. It is in the Hermes session.")
+TOO_LARGE = "Hermes' answer is too large to read out. It is in the Hermes session."
+QUEUED = ("Hermes is restarting. It has your question and will do it when it is "
+          "back, so do not ask it again.")
+NO_TIME = "There is no time left in this call for another question. Please call again."
+NO_ANSWER = "Hermes could not answer that."
+NOTHING_WAITING = "There is no question waiting for an answer."
+STILL_WORKING = "Hermes is still working on it."
+FIRST_ASKED = "From when you first asked: "
+MORE = " The rest is in the Hermes session."
+CUT_SHORT = " That answer was cut short; the rest is in the Hermes session."
+EDITS_FAILED = " Some file edits failed; the details are in the Hermes session."
+# Said once when the bridge hears its own voice. Not said a second time in
+# a row: a sentence that comes back is the next echo.
+HEARD_MYSELF = "Sorry, I heard my own voice there. Go ahead."
 
 UNITS = {word: n for n, word in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen "
@@ -279,31 +430,434 @@ def stub_answer(message):
     return f"The stub waited {seconds} seconds and the code word is heron."
 
 
+def bare_words(text):
+    """TEXT as lower-case words: no punctuation, no spacing. A sign before
+    a digit and a point or colon between digits are kept: "minus 5" and
+    "5", "1.5" and "15" are not the same thing to ask about."""
+    text = re.sub(r"(?<![\w.])-(?=\d)", " minus ", text.casefold())
+    text = re.sub(r"(?<=\d)[.:](?=\d)", "\u00b7", text)
+    return re.sub(r"[^\w\u00b7]+|_+", " ", text).split()
+
+
 def same_question(a, b):
     """Whether two messages are the same question, give or take case,
-    spacing and punctuation -- what a repeated tool call may change."""
-    def bare(text):
-        return re.sub(r"[\W_]+", " ", text.casefold()).strip()
-    return bare(a) == bare(b)
+    spacing and punctuation -- what a repeated tool call may change. A
+    message with no words in it is the same as nothing."""
+    words = bare_words(a)
+    return bool(words) and words == bare_words(b)
+
+
+def is_echo(message, said):
+    """Whether MESSAGE is SAID coming back through a microphone. What a
+    leak looks like: the message holds most of the answer, in the answer's
+    order, or it is the answer's last words (the mute lifted early).
+    Speech recognition garbles an echo, so this catches a clear one and
+    lets a doubtful one through. A caller's own follow-up may use the
+    answer's words, but neither most of them nor exactly its ending."""
+    heard, answer = bare_words(message), bare_words(said)
+    if len(heard) < ECHO_MIN_WORDS or not answer:
+        return False
+    blocks = difflib.SequenceMatcher(None, heard, answer, autojunk=False).get_matching_blocks()
+    if sum(block.size for block in blocks) / len(answer) >= ECHO_SHARE:
+        return True
+    tail = [block for block in blocks if block.size and block.b + block.size == len(answer)]
+    return bool(tail) and tail[0].size / len(heard) >= ECHO_TAIL
+
+
+# Pictographs, dingbats, arrows, variation selectors and joiners: nothing
+# a voice can say.
+UNSPOKEN = re.compile("[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2460-\u24FF"
+                      "\u2600-\u27BF\u2B00-\u2BFF\uFE00-\uFE0F\u200B-\u200F\u2060-\u2064"
+                      "\uFEFF]")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+SILENT = {"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"}
+# The footer Hermes appends when a file edit it reported did not happen.
+VERIFIER = "File-mutation verifier:"
+
+
+COMMAND_WORDS = ("sudo rm mv cp cat ls cd git docker systemctl journalctl ssh scp curl wget "
+                 "chmod chown kill apt pip python python3 bash sh echo sed awk grep find tar "
+                 "tailscale hermes make npm kubectl").split()
+
+
+def is_command(span):
+    """Whether text between backticks is a command line, as opposed to a
+    name, a path or a value: it has a flag or a shell operator, or it
+    starts with a command and goes on."""
+    words = span.split()
+    return bool(re.search(r"(?:^|\s)-{1,2}[A-Za-z]|[|;&<>]|\$\(", span)
+                or (len(words) > 1 and words[0] in COMMAND_WORDS))
+
+
+def without_images(text):
+    """TEXT with markdown images taken out, in one pass: an inlined picture
+    is megabytes of base64, and a pattern would walk it more than once."""
+    out, at = [], 0
+    while True:
+        start = text.find("![", at)
+        middle = text.find("](", start + 2) if start >= 0 else -1
+        end = text.find(")", middle + 2) if middle >= 0 else -1
+        if end < 0 or "\n" in text[start:middle]:
+            if start >= 0 and end >= 0:      # "![" that opens no image: keep going after it
+                out.append(text[at:start + 2])
+                at = start + 2
+                continue
+            out.append(text[at:])
+            return "".join(out)
+        out.append(text[at:start])
+        out.append(" ")
+        at = end + 1
+
+
+def spoken(text, limit=MAX_SAY, more=MORE):
+    """Hermes' answer as one line a voice can read: markdown, code, links,
+    tables and pictographs taken out, cut at a sentence end if it is over
+    LIMIT, with MORE to say that it was. A command line in backticks is
+    replaced; a name or a path in backticks is read."""
+    there_was_something = bool(text.strip())
+    text = without_images(text.replace("\r\n", "\n").replace("\r", "\n"))
+    edits_failed = VERIFIER in text
+    if edits_failed:
+        text = text[:text.index(VERIFIER)]
+        there_was_something = bool(text.strip())
+    # Fenced code out, then no more than MAX_CLEAN characters: only
+    # MAX_SAY are read, and the patterns below are not all linear.
+    kept, fenced = [], False
+    for line in text.split("\n"):
+        if re.match(r"\s*(```|~~~)", line):
+            fenced = not fenced
+        elif not fenced:
+            kept.append(line)
+    text = CONTROL.sub(" ", "\n".join(kept)[:MAX_CLEAN])
+    text = re.sub(r"<think>.*?</think>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"\[([^\]\n]+)\]\([^)\n]*\)", r"\1", text)            # a link keeps its text
+    text = re.sub(r"(?m)^[ \t]*MEDIA:\S+[ \t]*$", " ", text)
+    text = re.sub(r"MEDIA:\S+", "a file", text)
+    text = re.sub(r"\b(?:https?://|data:[a-z]+/)\S+", "a link", text)
+    text = re.sub(r"`([^`\n]+)`",
+                  lambda m: "a command" if is_command(m.group(1)) else m.group(1), text)
+    lines = []
+    for line in text.split("\n"):
+        marks = line.strip()
+        if marks and "-" in marks and not marks.strip("|:- \t"):          # a table or horizontal rule
+            continue
+        line = re.sub(r"^\s*(?:#{1,6}\s+|>+\s?|[-*+\u2022]\s+|\d{1,3}[.)]\s+)+", "", line)
+        if "|" in line:
+            line = ", ".join(cell.strip() for cell in line.strip().strip("|").split("|")
+                             if cell.strip())
+        # Emphasis marks go; a star or a tilde that is not one stays.
+        line = re.sub(r"(\*{1,3}|~~|__)(?=\S)(.+?)(?<=\S)\1", r"\2", line)
+        line = re.sub(r"(?<![\w*])_(?=\S)(.+?)(?<=\S)_(?![\w*])", r"\1", line)
+        line = " ".join(UNSPOKEN.sub("", line.replace("`", "")).split())
+        if not line:
+            continue
+        if line[-1] not in ".!?:;,":
+            line += "."
+        lines.append(line)
+    text = " ".join(lines)
+    if text.rstrip(".").upper() in SILENT:
+        text, there_was_something = "", False
+    # The notice that an edit failed is never the part that is cut off.
+    notice = EDITS_FAILED if edits_failed else ""
+    limit -= len(notice)
+    if not text:
+        text = NOT_FOR_THE_EAR if there_was_something else NOTHING
+    elif len(text) > limit:
+        cut = text[:limit - len(more)]
+        ends = [m.end() for m in re.finditer(r"[.!?](?=\s|\Z)", cut)]
+        if ends and ends[-1] >= limit // 3:
+            cut = cut[:ends[-1]]
+        else:
+            cut = cut[:-1].rsplit(" ", 1)[0].rstrip(",;:") + "."
+        text = cut + more
+    return text + notice
+
+
+def read_hermes_key(path):
+    """The value of the last API_SERVER_KEY line in Hermes' .env, or ''.
+    Only that line is looked at, and it is read the way Hermes' own
+    loader reads it: a quoted value ends at its closing quote, an
+    unquoted one at a comment. Never logged."""
+    key = ""
+    try:
+        for line in Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            name, sep, value = line.partition("=")
+            if not sep or name.strip() != "API_SERVER_KEY":
+                continue
+            value = value.strip()
+            if value[:1] in ("'", '"'):
+                closing = value.find(value[0], 1)
+                value = value[1:closing] if closing > 0 else value[1:]
+            else:
+                value = re.split(r"\s+#", value, maxsplit=1)[0]
+            key = value
+    except OSError:
+        pass
+    # A key Hermes would refuse to start with, or one that cannot go into a
+    # header, is no key.
+    usable = len(key) >= MIN_HERMES_KEY and re.fullmatch(r"[\x21-\x7e]+", key)
+    return key if usable else ""
+
+
+class Failed(Exception):
+    """A question that ends without an answer. SAY is read to the caller;
+    REASON goes to the log."""
+
+    def __init__(self, say, reason):
+        super().__init__(reason)
+        self.say, self.reason = say, reason
+
+
+class Call:
+    """What is remembered about one call."""
+
+    def __init__(self, run):
+        self.run = run
+        self.first_seen = self.last_used = time.time()
+        self.session = None       # the Hermes session, named at the first question
+        self.stuck = False        # Hermes will take nothing more on that session
+        # Questions sent to Hermes whose fate is not known, by their bare
+        # words: (key, the words as sent, when first asked). The same
+        # words asked again go under the same key.
+        self.unsettled = {}
+        self.said = ""            # the last thing handed over to be read out
+        self.said_at = 0.0
+        self.echo_refused = None  # the words last refused as an echo, and when
+        self.echo_refused_at = 0.0
 
 
 class Turn:
     def __init__(self, message):
         self.message = message
+        self.key = uuid.uuid4().hex
+        self.first_asked = None   # set when this is an earlier question again
         self.started = time.time()
         self.finished = None
         self.done = threading.Event()
         self.state = "pending"
         self.say = ""
         self.delivered = False
+        self.waiters = 0
+
+
+class Hermes:
+    """The client side of Hermes' API server, for one question at a time
+    per call."""
+
+    def __init__(self, url, env_path):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "http" or not parts.hostname:
+            raise ValueError(f"--hermes: {url!r} is not an http:// address")
+        self.host, self.port = parts.hostname, parts.port or 80
+        self.prefix = parts.path.rstrip("/")
+        self.env_path = env_path
+        self.key = read_hermes_key(env_path)
+
+    def request(self, method, path, timeout, headers=None, body=None):
+        """(status, body, whole): WHOLE is False when the body is shorter
+        than Hermes said it would be or longer than MAX_REPLY. TIMEOUT
+        bounds the whole exchange, not each read."""
+        deadline = time.time() + timeout
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            connection.request(method, self.prefix + path, body=body, headers=headers or {})
+            # Kept here: the connection lets go of its socket once the
+            # reply's head is in, and the reads below still need timing.
+            sock = connection.sock
+            response = connection.getresponse()
+            chunks, size = [], 0
+            # The response closes itself, and with it the socket, once its
+            # last byte has been read.
+            while size <= MAX_REPLY and not response.isclosed():
+                left = deadline - time.time()
+                if left <= 0:
+                    raise TimeoutError("the reply did not finish in time")
+                sock.settimeout(left)
+                chunk = response.read1(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            expected = response.getheader("Content-Length")
+            whole = size <= MAX_REPLY and (expected is None or not expected.isdigit()
+                                           or int(expected) == size)
+            return response.status, b"".join(chunks), whole
+        finally:
+            connection.close()
+
+    def check(self, patience=0):
+        """(ok, what to say about it): is Hermes up, and does it take the
+        key. A Hermes that is not there yet is waited for up to PATIENCE
+        seconds: its port is closed for half a minute after a restart."""
+        until = time.time() + patience
+        while True:
+            try:
+                status, _, _ = self.request("GET", "/health", 5)
+                if status != 200:
+                    return False, f"Hermes answered /health with HTTP {status}"
+                status, _, _ = self.request("GET", "/health/detailed", 5,
+                                            {"Authorization": "Bearer " + self.key})
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                if time.time() >= until:
+                    return False, f"Hermes is not reachable ({type(exc).__name__})"
+                time.sleep(3)
+        if status == 200:
+            return True, "Hermes reachable, key accepted"
+        if status == 401:
+            return False, "Hermes reachable, but it refuses the key"
+        return False, f"Hermes answered the key check with HTTP {status}"
+
+    @staticmethod
+    def error_code(data):
+        """The `error.code` of a refusal, if it is a plain word; else ''."""
+        try:
+            code = json.loads(data)["error"]["code"]
+        except (ValueError, LookupError, TypeError):
+            return ""
+        return code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", code) else ""
+
+    @staticmethod
+    def read_answer(data):
+        """What to say for a 200 reply, or Failed."""
+        try:
+            body = json.loads(data)
+            choice = body["choices"][0]
+            content = choice["message"].get("content")
+            reason = choice.get("finish_reason")
+            details = body.get("hermes")
+        except (ValueError, LookupError, TypeError, AttributeError):
+            raise Failed(TURN_FAILED, "the reply could not be read") from None
+        if reason == "error":       # the text is a diagnostic, not an answer
+            raise Failed(TURN_FAILED, "finish_reason error")
+        if reason == "cancelled":
+            raise Failed(STOPPED, "finish_reason cancelled")
+        content = content if isinstance(content, str) else ""
+        if reason == "length" and isinstance(details, dict) \
+                and details.get("error_code") == "output_truncated":
+            # One closing sentence, and room for it.
+            say = spoken(content, MAX_SAY - len(CUT_SHORT), more="")
+            return say if say in (NOTHING, NOT_FOR_THE_EAR) else say + CUT_SHORT
+        return spoken(content)
+
+    def answer(self, turn, call):
+        """Ask Hermes TURN's question for CALL and return what to say."""
+        if call.stuck:
+            raise Failed(STUCK, "the session was refused earlier in this call")
+        deadline = min(turn.started + TURN_DEADLINE,
+                       call.first_seen + CALL_LIMIT - CALL_MARGIN)
+        if deadline - time.time() < 1:
+            # Nothing is sent: the call would be over before the answer.
+            raise Failed(NO_TIME, "the call is nearly over; not sent to Hermes")
+        if call.session is None:
+            # Dots out: Hermes refuses a session id with ".." in it.
+            call.session = "voice-%s-%s" % (time.strftime("%Y%m%d"),
+                                            call.run.replace(".", "-")[:40])
+        payload = json.dumps({"stream": False, "messages": [
+            {"role": "system", "content": VOICE_NOTE},
+            {"role": "user", "content": turn.message}]}).encode()
+        # Until Hermes says how it ended, the same words asked again go
+        # under the same key, so that they are not done twice. The keys
+        # are in this process only: after a restart of the bridge a
+        # question still running in Hermes is a new one if asked again.
+        words = tuple(bare_words(turn.message))
+        call.unsettled.setdefault(words, (turn.key, turn.message, turn.started))
+        down_since = busy_since = None
+        key_reread = queued = False
+
+        def given_up(say, reason):
+            if queued:      # Hermes has it and will run it: say that, not "ask again"
+                return Failed(QUEUED, reason + ", after admission_queued")
+            return Failed(say, reason)
+
+        while True:
+            left = deadline - time.time()
+            if left < 1:
+                raise given_up(TIMED_OUT, "the deadline passed")
+            began = time.time()
+            try:
+                status, data, whole = self.request(
+                    "POST", "/v1/chat/completions", left, body=payload, headers={
+                        "Authorization": "Bearer " + self.key,
+                        "Content-Type": "application/json",
+                        "X-Hermes-Session-Id": call.session,
+                        "Idempotency-Key": turn.key})
+                if not whole and len(data) <= MAX_REPLY:
+                    raise ConnectionError("the reply was cut off")
+            except TimeoutError:
+                raise given_up(TIMED_OUT, "the deadline passed") from None
+            except (OSError, http.client.HTTPException) as exc:
+                now = time.time()
+                if now - began > 2 * RETRY_EVERY:
+                    down_since = None       # it held for a while: a new outage
+                down_since = down_since or now
+                if now - down_since >= DOWN_WINDOW:
+                    raise given_up(HERMES_DOWN, type(exc).__name__) from None
+                time.sleep(max(0, min(RETRY_EVERY, deadline - now)))
+                continue
+            down_since = None
+            code = self.error_code(data)
+            if status == 200:
+                # Hermes has said how the turn ended, whichever way.
+                call.unsettled.pop(words, None)
+                if not whole:
+                    raise Failed(TOO_LARGE, "the reply is over the size the bridge reads")
+                say = self.read_answer(data)
+                if turn.first_asked and time.time() - turn.first_asked > FRESH_FOR:
+                    say = FIRST_ASKED + say     # Hermes replayed an earlier run
+                return say
+            if status == 401:
+                fresh = read_hermes_key(self.env_path)
+                if fresh and fresh != self.key and not key_reread:
+                    self.key, key_reread = fresh, True
+                    continue
+                call.unsettled.pop(words, None)
+                raise Failed(KEY_REFUSED, "401")
+            if status == 503 and code == "admission_queued":
+                # Hermes is restarting and has saved the question: it runs
+                # once, when Hermes is back, and this key finds it again.
+                queued = True
+                time.sleep(max(0, min(QUEUED_RETRY, deadline - time.time())))
+                continue
+            if status in (429, 503) or (status == 409 and code == "queue_full"):
+                now = time.time()
+                if now - began > 2 * RETRY_EVERY:
+                    busy_since = None
+                busy_since = busy_since or now
+                down = status == 503
+                if now - busy_since >= (DOWN_WINDOW if down else BUSY_WINDOW):
+                    raise given_up(HERMES_DOWN if down else HERMES_BUSY, f"{status} {code}")
+                time.sleep(max(0, min(RETRY_EVERY, deadline - now)))
+                continue
+            if status == 409:
+                # unknown_execution, not_found, permission_denied,
+                # admission_conflict: nothing more will get through on
+                # this session.
+                call.unsettled.pop(words, None)
+                call.stuck = True
+                raise Failed(STUCK, f"409 {code}")
+            if status < 500 or (status == 502 and code == "agent_incomplete"):
+                call.unsettled.pop(words, None)     # refused, or ran and failed
+            # Any other 5xx can come after the question was admitted: the
+            # key is kept, so the same words find that turn again.
+            raise given_up(TURN_FAILED, f"{status} {code}")
 
 
 class Bridge:
-    def __init__(self, token, answer, log_text):
+    def __init__(self, token, answer, log_text, fresh_for=None):
+        """ANSWER(turn, call) returns what to say, or raises Failed.
+        LOG_TEXT: whether words go into the log. FRESH_FOR: how long an
+        uncollected answer may be given to the same question asked again
+        (None: as long as it is remembered)."""
         self.token = ("Bearer " + token).encode()
         self.answer = answer
         self.log_text = log_text
+        self.fresh_for = fresh_for
         self.turns = {}
+        self.calls = {}
         self.lock = threading.Lock()
         self.refused = 0
         self.refusal_logged = 0.0
@@ -314,6 +868,9 @@ class Bridge:
             print(time.strftime("%Y-%m-%d %H:%M:%S"), line, flush=True)
         except (OSError, ValueError):
             pass  # a log line that cannot be written must not lose a turn
+
+    def shown(self, text):
+        return repr(text[:200]) if self.log_text else f"{len(text)} chars"
 
     def log_refusal(self, what):
         """One line for a refused request, at most every ten seconds: a
@@ -340,80 +897,169 @@ class Bridge:
         if count:
             self.log(f"refused: {count} more in the last ten seconds")
 
-    def _work(self, run, turn):
+    def in_flight(self):
+        """How many questions are with Hermes (or the stub) right now."""
+        with self.lock:
+            return sum(1 for turn in self.turns.values() if not turn.done.is_set())
+
+    def _work(self, run, turn, call):
         try:
-            turn.say = self.answer(turn.message)
+            turn.say = self.answer(turn, call)
             turn.state = "answered"
+            why = ""
+        except Failed as failed:
+            turn.say, turn.state, why = failed.say, "failed", f": {failed.reason}"
         except Exception as exc:  # the caller must hear something either way
-            turn.say = "Hermes could not answer that."
-            turn.state = "failed"
-            self.log(f"run={run} failed: {type(exc).__name__}")
-        turn.finished = time.time()
+            turn.say, turn.state, why = NO_ANSWER, "failed", f": {type(exc).__name__}"
+        with self.lock:
+            turn.finished = time.time()
+            alone = turn.waiters == 0
         turn.done.set()
-        self.log(f"run={run} {turn.state} after {turn.finished - turn.started:.0f}s")
+        where = f" (session {call.session})" if call.session else ""
+        # With nobody waiting, this line is the record that there was an
+        # answer: the call may be over, and nothing else will say so.
+        self.log(f"run={run} {turn.state} after {turn.finished - turn.started:.0f}s{why}, "
+                 f"say {self.shown(turn.say)}" + (", nobody waiting" if alone else "") + where)
 
     def _prune(self, now):
         for key in [k for k, t in self.turns.items()
                     if t.finished and now - t.finished > KEEP]:
+            if not self.turns[key].delivered:
+                self.log(f"run={key} an answer was never collected; forgotten")
             del self.turns[key]
+        for key in [k for k, c in self.calls.items()
+                    if now - c.last_used > KEEP and k not in self.turns]:
+            del self.calls[key]
+
+    def _is_echo(self, call, message, now):
+        """Whether MESSAGE is the bridge's own voice coming back: the last
+        thing read out, while it is being read and a little after, or one
+        of the fixed sentences. Asked a second time in the same words it
+        is not: an echo does not repeat itself, a caller does."""
+        reading = len(call.said) / SAY_RATE + ECHO_AFTER
+        heard_itself = (call.said and now - call.said_at <= reading
+                        and is_echo(message, call.said)) \
+            or any(is_echo(message, sentence) for sentence in FIXED_SAYS)
+        if not heard_itself:
+            return False
+        if call.echo_refused and same_question(call.echo_refused, message) \
+                and now - call.echo_refused_at <= reading + 60:
+            call.echo_refused = None
+            return False
+        return True
 
     def ask(self, run, message):
-        """The turn to wait on for this question, or None if the call is
-        busy with a different one."""
+        """(turn, None) to wait on a turn for this question, or (None,
+        reply) when the question is not passed on: the call is busy with a
+        different one, or the "question" is the bridge's own voice coming
+        back. A turn returned counts the asker as waiting for it."""
+        now = time.time()
         with self.lock:
-            self._prune(time.time())
+            self._prune(now)
+            call = self.calls.setdefault(run, Call(run))
+            call.last_used = now
             turn = self.turns.get(run)
             if turn is not None and not turn.done.is_set():
                 if same_question(turn.message, message):
                     self.log(f"run={run} the same question again: waiting on the first")
-                    return turn
+                    turn.waiters += 1
+                    return turn, None
                 self.log(f"run={run} a different question while one is running: "
                          f"not passed on")
-                return None
+                return None, BUSY
+            if self._is_echo(call, message, now):
+                # Said once; a second echo straight after gets silence, or
+                # the sentence itself would keep coming back.
+                again = call.echo_refused is not None and now - call.echo_refused_at <= 30
+                call.echo_refused, call.echo_refused_at = message, now
+                self.log(f"run={run} the bridge's own voice came back as a question "
+                         f"({self.shown(message)}): not passed on")
+                return None, {"state": "echo", "say": "" if again else HEARD_MYSELF}
             if turn is not None and not turn.delivered \
                     and same_question(turn.message, message):
-                self.log(f"run={run} the same question again: its answer was waiting")
-                return turn
-            if turn is not None and not turn.delivered:
+                if self.fresh_for is None or now - turn.finished <= self.fresh_for:
+                    self.log(f"run={run} the same question again: its answer was waiting")
+                    turn.waiters += 1
+                    return turn, None
+                self.log(f"run={run} the same question again: its answer is "
+                         f"{now - turn.finished:.0f}s old, asking anew")
+            elif turn is not None and not turn.delivered:
                 self.log(f"run={run} an answer was never collected; dropped")
             turn = self.turns[run] = Turn(message)
+            turn.waiters = 1
+            earlier = call.unsettled.get(tuple(bare_words(message)))
+            if earlier:
+                # Asked before and never settled: the same key and the same
+                # words, so that Hermes joins that turn and does not run a
+                # second one.
+                turn.key, turn.message, turn.first_asked = earlier
+                self.log(f"run={run} asked before and not settled: same key again")
             try:
-                threading.Thread(target=self._work, args=(run, turn), daemon=True).start()
+                threading.Thread(target=self._work, args=(run, turn, call),
+                                 daemon=True).start()
             except RuntimeError:
                 # No worker, so nothing would ever finish this turn.
-                turn.state, turn.say = "failed", "Hermes could not answer that."
+                turn.state, turn.say = "failed", NO_ANSWER
                 turn.finished = time.time()
                 turn.done.set()
-        shown = repr(message[:200]) if self.log_text else f"{len(message)} chars"
-        self.log(f"run={run} turn: {shown}")
-        return turn
+        self.log(f"run={run} turn: {self.shown(message)}")
+        return turn, None
 
     def waiting(self, run):
         """The turn /result should wait on: one that is running, or one
-        whose answer has not been handed over yet."""
+        whose answer has not been handed over yet. Counts the asker as
+        waiting for it."""
         with self.lock:
             self._prune(time.time())
             turn = self.turns.get(run)
-            return None if turn is None or turn.delivered else turn
+            if turn is None or turn.delivered:
+                return None
+            turn.waiters += 1
+            return turn
 
     def reply(self, run, path, turn):
-        """(body, turn-or-None): what to send, and the turn to mark as
-        handed over once it has been sent. The state sent is logged: at
-        the long-poll limit it is the only record of which way it went."""
+        """(body, turn-or-None): what to send, and the turn that was
+        marked as handed over in giving it (to be un-marked if the send
+        fails). The state sent is logged: at the long-poll limit it is the
+        only record of which way it went."""
         what = path.lstrip("/")
         if turn is None:
             self.log(f"run={run} {what} -> failed: nothing waiting")
-            return {"state": "failed", "say": "There is no question waiting for an answer."}, None
-        if turn.done.wait(LONG_POLL):
+            return {"state": "failed", "say": NOTHING_WAITING}, None
+        turn.done.wait(LONG_POLL)
+        with self.lock:
+            turn.waiters -= 1
+            done = turn.done.is_set()
+            if done:
+                # Handed over here, under the lock, so that a request
+                # arriving while this one is being sent finds nothing
+                # waiting. What is read out is kept for a while, to know
+                # it again if it comes back through the microphone.
+                turn.delivered = True
+                call = self.calls.get(run)
+                if call is not None:
+                    call.said, call.said_at = turn.say, time.time()
+        if done:
             self.log(f"run={run} {what} -> {turn.state}")
             return {"state": turn.state, "say": turn.say}, turn
         self.log(f"run={run} {what} -> pending after {time.time() - turn.started:.0f}s")
-        return {"state": "pending", "say": "Hermes is still working on it."}, None
+        return {"state": "pending", "say": STILL_WORKING}, None
+
+    def not_sent(self, run, turn):
+        """The answer could not be sent after all: it is still waiting."""
+        with self.lock:
+            turn.delivered = False
+        self.log(f"run={run} the answer could not be sent: the asker had gone")
 
 
 BUSY = {"state": "busy",
         "say": "I did not pass that on, because Hermes has not finished your last question."}
 UNREACHABLE = "Hermes could not be reached."
+# Every sentence the bridge itself has read out, whatever Hermes said:
+# any of them coming back as a "question" is the microphone.
+FIXED_SAYS = (HERMES_DOWN, KEY_REFUSED, TURN_FAILED, TIMED_OUT, HERMES_BUSY, STUCK, STOPPED,
+              NOTHING, NOT_FOR_THE_EAR, TOO_LARGE, QUEUED, NO_TIME, NO_ANSWER,
+              NOTHING_WAITING, STILL_WORKING, HEARD_MYSELF, BUSY["say"], UNREACHABLE)
 
 
 def handler_for(bridge, mode):
@@ -473,7 +1119,7 @@ def handler_for(bridge, mode):
         def do_GET(self):
             self.deadline.cancel()
             if self.path == "/healthz":
-                self.send(200, {"ok": True, "mode": mode})
+                self.send(200, {"ok": True, "mode": mode, "in_flight": bridge.in_flight()})
             else:
                 self.failed(404, UNREACHABLE, "not found", known=False)
 
@@ -525,15 +1171,18 @@ def handler_for(bridge, mode):
                 if not isinstance(message, str) or not message.strip():
                     self.failed(400, "I did not catch a question.", run=run)
                     return
-                turn = bridge.ask(run, message.strip()[:MAX_MESSAGE])
+                turn, at_once = bridge.ask(run, message.strip()[:MAX_MESSAGE])
                 if turn is None:
-                    bridge.log(f"run={run} turn -> busy")
-                    self.send(200, BUSY)
+                    bridge.log(f"run={run} turn -> {at_once['state']}")
+                    self.send(200, at_once)
                     return
             reply, handed_over = bridge.reply(run, self.path, turn)
-            self.send(200, reply)
-            if handed_over is not None:
-                handed_over.delivered = True
+            try:
+                self.send(200, reply)
+            except OSError:
+                if handed_over is not None:
+                    bridge.not_sent(run, handed_over)
+                raise
 
     return Handler
 
@@ -555,25 +1204,54 @@ def is_this_host(address):
         return False
 
 
+def network_ranges(name, patience=20):
+    """The address ranges of the Docker network NAME, as Docker reports them."""
+    out = subprocess.run(
+        ["docker", "network", "inspect", name, "--format",
+         "{{range .IPAM.Config}}{{.Subnet}} {{end}}"],
+        capture_output=True, text=True, timeout=patience, check=True).stdout
+    ranges = [ipaddress.ip_network(cidr) for cidr in out.split()]
+    if not ranges:
+        raise ValueError(f"Docker network {name} has no address range")
+    return ranges
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, address, handler, bridge, allow):
+    def __init__(self, address, handler, bridge, allow, network=None):
         super().__init__(address, handler)
         self.bridge = bridge
         self.allow = allow
+        self.network = network        # the Docker network ALLOW was read from
+        self.network_read = time.time()
         self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
 
-    def verify_request(self, request, client_address):
+    def allowed(self, address):
         try:
-            peer = ipaddress.ip_address(client_address[0])
+            peer = ipaddress.ip_address(address)
         except ValueError:
             return False
-        if any(peer in network for network in self.allow) \
-                or is_this_host(client_address[0]):
+        return any(peer in network for network in self.allow) or is_this_host(address)
+
+    def verify_request(self, request, client_address):
+        address = client_address[0]
+        if self.allowed(address):
             return True
-        self.bridge.log_refusal(f"connection from {client_address[0]}, outside --allow")
+        # The network can have been made again with another range since
+        # the bridge started. Looked at again, at most twice a minute.
+        if self.network and time.time() - self.network_read >= 30:
+            self.network_read = time.time()
+            try:
+                # Briefly: this is the loop that accepts connections.
+                self.allow = network_ranges(self.network, patience=3)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            if self.allowed(address):
+                return True
+        self.bridge.log_refusal(f"connection from {address}, not this host and not "
+                                + (f"on {self.network}" if self.network else "in --allow"))
         return False
 
     def process_request(self, request, client_address):
@@ -605,46 +1283,111 @@ class Server(ThreadingHTTPServer):
                         f"{type(sys.exc_info()[1]).__name__}")
 
 
+def misconfigured(message):
+    """Stop with the status that tells systemd a restart would not help."""
+    print(message, file=sys.stderr)
+    sys.exit(EX_CONFIG)
+
+
+def bridge_token():
+    """The bridge's own token, or stop: it is needed in every serving mode."""
+    try:
+        mode = SECRETS.stat().st_mode
+    except OSError:
+        misconfigured(f"no {SECRETS}; run with --init-secrets first")
+    if mode & 0o077:
+        misconfigured(f"{SECRETS} can be read by other users; chmod 600 it first")
+    token = read_secret("BRIDGE_TOKEN")
+    if len(token) < MIN_TOKEN:
+        misconfigured(f"no BRIDGE_TOKEN of at least {MIN_TOKEN} characters in {SECRETS}; "
+                      f"run with --init-secrets first")
+    return token
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--init-secrets", action="store_true",
                         help="create the secrets file with a fresh BRIDGE_TOKEN and exit")
+    parser.add_argument("--live", action="store_true", help="ask Hermes")
     parser.add_argument("--stub", action="store_true",
-                        help="answer from a timer, not from Hermes (the only mode so far)")
+                        help="answer from a timer, not from Hermes")
+    parser.add_argument("--check-config", action="store_true",
+                        help="exit 0 if the bridge could start (with --live: in live "
+                             "mode), else 78 with the reason; prints nothing secret")
+    parser.add_argument("--check-hermes", action="store_true",
+                        help="say whether Hermes is up and takes the key, and exit")
+    parser.add_argument("--hermes", default=HERMES_URL, metavar="URL",
+                        help=f"Hermes' API server (default {HERMES_URL})")
+    parser.add_argument("--hermes-env", type=Path, default=HERMES_ENV, metavar="PATH",
+                        help="the file whose API_SERVER_KEY line is the key to Hermes")
+    parser.add_argument("--log-text", action="store_true",
+                        help="live mode: log the first 200 characters of each "
+                             "question and answer")
     parser.add_argument("--bind", default=BIND)
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--allow", action="append", metavar="CIDR",
                         help=f"take connections from this range as well as from "
                              f"this host; repeatable. Default: {', '.join(ALLOW)}")
+    parser.add_argument("--allow-network", metavar="NAME",
+                        help="take connections from the Docker network NAME, and from "
+                             "this host, and from nowhere else")
     args = parser.parse_args()
 
     if args.init_secrets:
         return init_secrets()
-    if not args.stub:
-        sys.exit("only --stub exists so far: the bridge has not been given a way to "
-                 "reach Hermes yet")
+    if args.live and args.stub:
+        parser.error("--live and --stub are two different bridges")
+    if args.allow and args.allow_network:
+        parser.error("--allow and --allow-network are two ways to say the same thing")
+
+    hermes = None
+    if args.live or args.check_hermes:
+        try:
+            hermes = Hermes(args.hermes, args.hermes_env)
+        except ValueError as exc:
+            misconfigured(str(exc))
+        if not hermes.key:
+            misconfigured(f"no API_SERVER_KEY line of at least {MIN_HERMES_KEY} "
+                          f"characters in {args.hermes_env}: that is the key to Hermes")
+    if args.check_hermes:
+        ok, text = hermes.check(patience=45)
+        print(text)
+        return 0 if ok else 1
     try:
         allow = [ipaddress.ip_network(cidr) for cidr in args.allow or ALLOW]
     except ValueError as exc:
-        sys.exit(f"--allow: {exc}")
-    try:
-        mode = SECRETS.stat().st_mode
-    except OSError:
-        sys.exit(f"no {SECRETS}; run with --init-secrets first")
-    if mode & 0o077:
-        sys.exit(f"{SECRETS} can be read by other users; chmod 600 it first")
-    token = read_secret("BRIDGE_TOKEN")
-    if len(token) < MIN_TOKEN:
-        sys.exit(f"no BRIDGE_TOKEN of at least {MIN_TOKEN} characters in {SECRETS}; "
-                 f"run with --init-secrets first")
+        misconfigured(f"--allow: {exc}")
+    if args.check_config:
+        bridge_token()
+        return 0
+    if not (args.live or args.stub):
+        parser.error("say which bridge to run: --live or --stub")
 
-    # The caller's words go into the log; none of them may stop a line
+    token = bridge_token()
+    if args.allow_network:
+        # Docker may not be up yet at boot: a plain failure, so that the
+        # unit is started again.
+        try:
+            allow = network_ranges(args.allow_network)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(f"--allow-network {args.allow_network}: {type(exc).__name__}")
+
+    # A caller's words may go into the log; none of them may stop a line
     # from being written.
     sys.stdout.reconfigure(errors="backslashreplace")
-    bridge = Bridge(token, stub_answer, log_text=True)
-    server = Server((args.bind, args.port), handler_for(bridge, "stub"), bridge, allow)
-    bridge.log(f"stub bridge listening on {args.bind}:{args.port}")
+    if args.live:
+        bridge = Bridge(token, hermes.answer, log_text=args.log_text, fresh_for=FRESH_FOR)
+        mode = "live"
+    else:
+        bridge = Bridge(token, lambda turn, call: stub_answer(turn.message), log_text=True)
+        mode = "stub"
+    server = Server((args.bind, args.port), handler_for(bridge, mode), bridge, allow,
+                    args.allow_network)
+    bridge.log(f"{mode} bridge listening on {args.bind}:{args.port}, taking connections "
+               f"from this host and {', '.join(str(n) for n in allow)}")
+    if args.live:
+        bridge.log(hermes.check()[1])
     try:
         server.serve_forever()
     except KeyboardInterrupt:

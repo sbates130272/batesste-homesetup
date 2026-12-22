@@ -1,0 +1,28 @@
+# The voice bridge in live mode: what a Dograh web call talks to when it
+# wants Hermes (hermes-voice-bridge.py). Listens on docker0's address,
+# takes connections from the Dograh network and from this host, and asks
+# Hermes on 127.0.0.1:8642 with the key it reads from Hermes' own .env.
+# Installed by dograh/deploy.sh together with the script it runs -- this
+# repo is the source of truth.
+#
+# No ordering on Docker or the network: a user unit cannot have one. Until
+# Docker is up the bridge cannot look up the Dograh network and exits, and
+# Restart= brings it back. Exit status 78 is a configuration error (no
+# secrets file, no token, no key to Hermes): a restart would not help, so
+# there is none.
+[Unit]
+Description=Hermes voice bridge (Dograh web call -> Hermes)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B %h/.local/lib/batesste-dograh/hermes-voice-bridge.py --live --allow-network dograh_app-network
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+LimitNOFILE=4096
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
