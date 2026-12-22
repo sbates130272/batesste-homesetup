@@ -317,18 +317,25 @@ times.
 # Dograh
 
 The [dograh](./dograh) folder runs [Dograh][ref-dograh], a self-hosted
-voice-agent platform, as a Docker Compose stack on the home server. It
-is there for one job: the phone mode of the Hermes Talk plugin, which
-continues a Hermes conversation over a call.
+voice-agent platform, as a Docker Compose stack on the home server.
+Today it gives a browser on the tailnet a spoken conversation with a
+model on `snoc-strix`. The aim is to speak with Hermes itself, and a
+small bridge for that is being tried out in stub mode
+(`hermes-voice-bridge.py`). Phone calls placed by Hermes through the
+Hermes Talk plugin come after that, and need a carrier and a number.
 
-The vendor's compose file is kept verbatim and every local decision is
-in an override beside it. The database and cache are not published at
-all; the three ports a browser needs bind to loopback and reach the
-tailnet through `tailscale serve`, which is also what gives the browser
-the HTTPS origin a microphone requires. `deploy.sh` re-asserts the
-stack, those serve entries and the plugin's endpoint settings, and
-finishes by checking the path a browser actually takes. The two phone
-units are installed only once the plugin's secrets have been entered.
+The vendor's compose file is kept as upstream ships it, bar two
+scanner marks, and the local decisions are in an override beside it.
+The database and cache are not published at all; the three ports a
+browser needs bind to loopback and reach the tailnet through
+`tailscale serve` under the stack's own name,
+`dograh.fold-leaffish.ts.net`, which is also what gives the browser the
+HTTPS origin a microphone requires. Run the stack through `deploy.sh`,
+which also sets the image registry: it re-asserts the stack, those
+serve entries and the plugin's endpoint settings, and finishes by
+checking the path a browser actually takes. The two phone units are
+installed only once the plugin's secrets are entered and
+`hermes talk phone setup` has switched Phone mode on.
 
 # Firefly III
 
