@@ -161,7 +161,7 @@ done
 echo "== session-title-clamp"
 # The plugin's one pure function, with the LLM call stubbed out. HOME is
 # the scratch directory so nothing under ~/.hermes is read or written.
-HOME="$T" python3 - "$HERMES/plugins/session-title-clamp/main.py" <<'PY' > "$T/clamp.out" 2>&1 || true
+HOME="$T" python3 -B - "$HERMES/plugins/session-title-clamp/main.py" <<'PY' > "$T/clamp.out" 2>&1 || true
 import importlib.util, sys, types
 sys.modules.setdefault("requests", types.ModuleType("requests"))
 spec = importlib.util.spec_from_file_location("clamp", sys.argv[1])
@@ -173,6 +173,7 @@ cases = {
     "short words": "zot retention policy",
     "one very long word": "x" * 60,
     "llm gave nothing": None,
+    "llm answered with a bullet": "- zot retention policy",
 }
 results = {}
 for name, answer in cases.items():
@@ -194,7 +195,8 @@ checks = {
         in_profile == root / "profiles" / "coder" and in_default == root,
     "a profile's sessions are renamed with -p <name>":
         m.profile_args(in_profile) == ["-p", "coder"],
-    "the default agent's are renamed with no flag": m.profile_args(in_default) == [],
+    "the default agent's are renamed with -p default, never a bare hermes":
+        m.profile_args(in_default) == ["-p", "default"],
     "each agent keeps its own record of clamped sessions":
         m.clamped_sessions(in_profile) is not m.clamped_sessions(in_default),
 }
@@ -210,29 +212,39 @@ db = sqlite3.connect(home / "state.db")
 db.execute("create table sessions (id text primary key, title text)")
 db.execute("insert into sessions values ('s1', 'Review the repository code and explain the deploy')")
 db.commit(); db.close()
-fake.get_hermes_home = lambda: home
-ran = []
+# Hermes keeps the home in a context-local, and so does this stand-in: a
+# thread started with threading.Thread begins in a fresh context and sees
+# the default agent's home, exactly as it would in the gateway. A hook
+# that asked for the home from inside its worker would get the wrong one.
+import contextvars
+bound = contextvars.ContextVar("hermes_home", default=root)
+fake.get_hermes_home = lambda: bound.get()
+
+def start_as(agent_home, **kw):
+    ctx = contextvars.copy_context()
+    ctx.run(bound.set, agent_home)
+    ctx.run(m.on_session_start, **kw)
+
+ran, llm_homes = [], []
 m.subprocess.run = lambda cmd, **kw: (ran.append(cmd), types.SimpleNamespace(returncode=0))[1]
 m.time.sleep = lambda s: None
-m.get_llm_title = lambda title, home=None: "repository deploy review"
+m.get_llm_title = lambda title, home=None: (llm_homes.append(home), "repository deploy review")[1]
 threads = []
 real_thread = m.threading.Thread
 m.threading.Thread = lambda **kw: (threads.append(real_thread(**kw)), threads[-1])[1]
-m.on_session_start(session_id="s1", model="x", platform="gateway")
-fake.get_hermes_home = lambda: root          # the caller's context is gone by the time the thread runs
+start_as(home, session_id="s1", model="x", platform="gateway")
 for t in threads:
     t.join(10)
-fake.get_hermes_home = lambda: home
-m.on_session_start(session_id="s1")            # a second start of a clamped session does nothing
+start_as(home, session_id="s1")                # a second start of a clamped session does nothing
 # An agent whose state.db cannot be read: the worker gives up quietly.
-fake.get_hermes_home = lambda: home.parent / "nowhere"
-m.on_session_start(session_id="s2")
+start_as(home.parent / "nowhere", session_id="s2")
 for t in threads:
     t.join(10)
 cmd = ran[0] if ran else []
 checks = {
     "the title is read from that agent's own state.db, and renamed there":
         cmd[:5] == ["hermes", "-p", "coder", "sessions", "rename"] and cmd[5] == "s1",
+    "the worker carries that agent's home to the model call": llm_homes == [home],
     "the new title is the clamped one":
         len(cmd) == 7 and cmd[6].startswith("repository-deploy-review-") and len(cmd[6]) <= 28,
     "the session is recorded as done in that agent's home":
@@ -242,6 +254,7 @@ checks = {
         len(ran) == 1 and not m.in_flight,
     "every clamped title fits 28 characters": all(len(r) <= 28 for r in results.values()),
     "every clamped title carries the suffix": all(m.CLAMPED_RE.match(r) for r in results.values()),
+    "no clamped title starts with a dash": not any(r.startswith("-") for r in results.values()),
     "three short words are all kept": results["short words"].startswith("zot-retention-policy-"),
     "long words are dropped from the end": results["three long words"].startswith("infrastructure-"),
     "a clamped title is recognised": m.is_clamped(results["short words"]),

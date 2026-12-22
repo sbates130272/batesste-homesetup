@@ -34,8 +34,10 @@ def hermes_home() -> Path:
 
 def profile_args(home: Path) -> list:
     """What `hermes` needs to act on this home: `-p <name>` for a named
-    profile, nothing for the default agent."""
-    return ["-p", home.name] if home.parent.name == "profiles" else []
+    profile, `-p default` for the default agent. Always explicit: a bare
+    `hermes` follows whatever profile was last made sticky with
+    `hermes profile use`, and would look for the session in that one."""
+    return ["-p", home.name if home.parent.name == "profiles" else "default"]
 
 
 def _log(home: Path, message: str):
@@ -223,7 +225,10 @@ def clamp_title(title: str, home: Path = None) -> str:
     budget = MAX_CHARS - SUFFIX_CHARS
     while len(words) > 1 and len("-".join(words)) > budget:
         words.pop()
-    short = "-".join(words)[:budget].rstrip("-")
+    # No dash at either end: a title that starts with one (the model
+    # answered with a bullet, or the first word was a flag like "-v") is
+    # read as an option by `hermes sessions rename` and the rename fails.
+    short = "-".join(words)[:budget].strip("-")
     if not short:
         return None
 
