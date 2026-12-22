@@ -35,7 +35,20 @@ else
     ok "diff redacts inline credentials"
 fi
 
+cp "$T/config.yaml" "$T/before-apply.yaml"
 apply > "$T/apply.out"
+backup="$(find "$T/backups/config" -name 'config.yaml.deploy.*' 2>/dev/null | sort | tail -n 1)"
+if [ -n "$backup" ] && cmp -s "$backup" "$T/before-apply.yaml" \
+        && [ "$(stat -c %a "$backup")" = 600 ] && [ "$(stat -c %a "$T/config.yaml")" = 600 ]; then
+    ok "the backup is the file as it was, and both are private"
+else
+    fail "the backup is the file as it was, and both are private"
+fi
+if [ -e "$T/backups/config/.config.yaml.pending" ] || [ -e "$T/config.yaml.tmp" ]; then
+    fail "no work file is left behind"
+else
+    ok "no work file is left behind"
+fi
 apply > "$T/again.out"
 expect "second apply is a no-op"             'already matches the overlays' "$T/again.out"
 
@@ -97,6 +110,53 @@ else
 fi
 cmp -s "$T/broken.yaml" "$T/broken.orig" \
     && ok "an unparseable live config is left alone" || fail "an unparseable live config is left alone"
+
+# The same key twice is what a block appended twice by a bad edit looks
+# like. PyYAML would keep the second copy and the apply would write the
+# file back without the first; Hermes calls such a file corrupt.
+printf 'model:\n  default: x\nplugins:\n  enabled: [kept]\nplugins:\n  enabled: []\n' > "$T/dup.yaml"
+cp "$T/dup.yaml" "$T/dup.orig"
+if "$HERMES/apply-model-config.py" --config "$T/dup.yaml" --profiles "$T/profiles" \
+        > "$T/dup.out" 2>&1; then
+    fail "a live config with a duplicate key is refused"
+else
+    ok "a live config with a duplicate key is refused"
+fi
+cmp -s "$T/dup.yaml" "$T/dup.orig" \
+    && ok "a live config with a duplicate key is left alone" || fail "a live config with a duplicate key is left alone"
+
+# plugins.enabled emptied to nothing is the state plugins.yaml exists to
+# repair, whether the list is empty or the key holds no value at all.
+for shape in 'plugins:\n  enabled:\n' 'plugins:\n'; do
+    # shellcheck disable=SC2059  # the shapes are format strings on purpose
+    printf "model:\n  default: x\n${shape}" > "$T/null.yaml"
+    if "$HERMES/apply-model-config.py" --config "$T/null.yaml" --profiles "$T/profiles" \
+            > "$T/null.out" 2>&1 \
+            && python3 -c "
+import sys, yaml
+sys.exit(0 if 'hermes-talk' in yaml.safe_load(open(sys.argv[1]))['plugins']['enabled'] else 1)" "$T/null.yaml"; then
+        ok "plugins are restored into an emptied section"
+    else
+        fail "plugins are restored into an emptied section"; sed 's/^/        /' "$T/null.out" | tail -5
+    fi
+done
+
+# Any other shape there is one Hermes refuses to read and the apply cannot
+# merge into: it says so in one line and writes nothing.
+for shape in 'plugins: abc\n' 'plugins:\n  enabled: {a: 1}\n' 'plugins:\n  enabled: [a, {b: 1}]\n'; do
+    # shellcheck disable=SC2059  # the shapes are format strings on purpose
+    printf "model:\n  default: x\n${shape}" > "$T/shape.yaml"
+    cp "$T/shape.yaml" "$T/shape.orig"
+    if "$HERMES/apply-model-config.py" --config "$T/shape.yaml" --profiles "$T/profiles" \
+            > "$T/shape.out" 2>&1 || grep -q Traceback "$T/shape.out"; then
+        fail "a plugins section of the wrong shape is refused in one line"
+        sed 's/^/        /' "$T/shape.out" | tail -5
+    elif cmp -s "$T/shape.yaml" "$T/shape.orig" && grep -q 'nothing written' "$T/shape.out"; then
+        ok "a plugins section of the wrong shape is refused in one line"
+    else
+        fail "a plugins section of the wrong shape is refused in one line"
+    fi
+done
 
 echo "== session-title-clamp"
 # The plugin's one pure function, with the LLM call stubbed out. HOME is
@@ -269,6 +329,26 @@ expect "what Hermes reported is quoted"      'Hermes itself reports core as disa
 printf 'plugins:\n  enabled: [core]\nplugins:\n  enabled: []\n' > "$P/config.yaml"
 plugcheck > "$T/pc-dup.out" 2>&1 && fail "a config with a duplicate key fails" || ok "a config with a duplicate key fails"
 expect "the duplicate key is named"          "duplicate key 'plugins'" "$T/pc-dup.out"
+
+# A YAML merge key is not a duplicate key, and neither is a key that
+# overrides a merged one, wherever the mapping is used again. Two merge
+# keys in one mapping are a duplicate, as Hermes has it.
+printf 'base: &base\n  a: 1\nother:\n  <<: *base\n  a: 2\nplugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-merge.out" 2>&1 && ok "a config with a YAML merge key is read" \
+    || { fail "a config with a YAML merge key is read"; sed 's/^/        /' "$T/pc-merge.out"; }
+printf 'base: &a {k: 1}\nx:\n  inner: &b {<<: *a, k: 2}\ny: {<<: *b}\nplugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-merge2.out" 2>&1 && ok "an overridden merged key used twice is not a duplicate" \
+    || { fail "an overridden merged key used twice is not a duplicate"; sed 's/^/        /' "$T/pc-merge2.out"; }
+printf 'o: {=: 1, y: 2}\nplugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-value.out" 2>&1 && ok "a config with a YAML value key is read" \
+    || { fail "a config with a YAML value key is read"; sed 's/^/        /' "$T/pc-value.out"; }
+printf 'base: &a {k: 1}\nx:\n  <<: *a\n  <<: *a\nplugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-merge3.out" 2>&1 && fail "two merge keys in one mapping are a duplicate" \
+    || expect "two merge keys in one mapping are a duplicate" "duplicate key" "$T/pc-merge3.out"
+# A plain `=` key and a quoted "=" are the same key.
+printf 'o: {=: 1, "=": 2}\nplugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-value2.out" 2>&1 && fail "a value key and a quoted equals sign are a duplicate" \
+    || expect "a value key and a quoted equals sign are a duplicate" "duplicate key" "$T/pc-value2.out"
 
 plugcheck --local-targets > "$T/pc-targets.out"
 [ "$(wc -l < "$T/pc-targets.out")" -eq 2 ] && ok "local plugins are targeted at every agent that needs them" \

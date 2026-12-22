@@ -55,24 +55,40 @@ HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_HOME = pathlib.Path.home() / ".hermes"
 DEFAULT_MANIFEST = HERE / "plugins.yaml"
 STATES = ("enabled", "ignored")
+# The merge key `<<` and the value key `=`, which PyYAML resolves itself.
+SPECIAL_KEY_TAGS = ("tag:yaml.org,2002:merge", "tag:yaml.org,2002:value")
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a mapping with the same key twice."""
+    """SafeLoader that refuses a mapping with the same key twice.
 
-    def construct_mapping(self, node, deep=False):
-        seen = set()
-        for key_node, _ in node.value:
-            try:
-                key = self.construct_object(key_node, deep=deep)
-                hash(key)
-            except TypeError:
-                continue
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    None, None, f"duplicate key {key!r}", key_node.start_mark)
-            seen.add(key)
-        return super().construct_mapping(node, deep)
+    The check is made in flatten_mapping, the first thing PyYAML does to a
+    mapping node whether it is being built itself or merged into another
+    with `<<`, and once per node. Flattening rewrites the node in place,
+    copying the merged keys in beside the ones that override them; looked
+    at afterwards, a legitimate override reads as a duplicate."""
+
+    def flatten_mapping(self, node):
+        checked = self.__dict__.setdefault("_checked_nodes", set())
+        if id(node) not in checked:
+            checked.add(id(node))
+            seen = set()
+            for key_node, _ in node.value:
+                if key_node.tag == SPECIAL_KEY_TAGS[0]:
+                    key = (key_node.tag,)   # a second `<<` is a duplicate too
+                elif key_node.tag == SPECIAL_KEY_TAGS[1]:
+                    key = "="               # and `=` is the same key as "="
+                else:
+                    try:
+                        key = self.construct_object(key_node, deep=True)
+                        hash(key)
+                    except TypeError:
+                        continue
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"duplicate key {key!r}", key_node.start_mark)
+                seen.add(key)
+        super().flatten_mapping(node)
 
 
 def load_manifest(path):

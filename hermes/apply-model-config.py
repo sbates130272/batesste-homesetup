@@ -60,7 +60,6 @@ import difflib
 import importlib.util
 import os
 import pathlib
-import shutil
 import sys
 import time
 
@@ -127,9 +126,15 @@ def load_check_plugins():
 
 
 def ensure_plugins(config, names):
-    """Add names to config's plugins.enabled request, keeping what is there."""
+    """Add names to config's plugins.enabled, keeping what is there. A
+    plugins section or an enabled list that is empty in the YAML (null) is
+    exactly the state this exists to repair, so it is treated as empty."""
     if names:
-        wanted = config.setdefault("plugins", {}).setdefault("enabled", [])
+        if config.get("plugins") is None:
+            config["plugins"] = {}
+        if config["plugins"].get("enabled") is None:
+            config["plugins"]["enabled"] = []
+        wanted = config["plugins"]["enabled"]
         wanted.extend(name for name in names if name not in wanted)
 
 
@@ -180,16 +185,30 @@ def load_live(path):
     write back a config with this repo's keys and no others -- no
     dashboard login, no platforms.
     """
-    raw = path.read_text()
+    # Bytes, so that the backup written from them is the file as it was.
+    raw = path.read_bytes()
     try:
-        config = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
+        # Duplicate keys rejected, as Hermes rejects them. Plain PyYAML keeps
+        # the last of two and says nothing, so a block appended twice by a
+        # bad edit would be merged and written back without its first copy.
+        config = yaml.load(raw, Loader=load_check_plugins().UniqueKeyLoader)
+    except (yaml.YAMLError, ValueError) as exc:
         problem = str(exc).splitlines()[0]
         sys.exit(f"{path} does not parse ({problem}) -- nothing written. "
                  f"Fix it or restore one from {path.parent / 'backups' / 'config'}.")
     if not isinstance(config, dict) or not config:
         sys.exit(f"{path} is empty or not a mapping -- nothing written. "
                  f"Refusing to rebuild it from the overlays alone.")
+    # Empty (null) is the state the apply repairs. Any other shape is
+    # something Hermes refuses to read and this cannot merge into.
+    plugins = config.get("plugins")
+    if plugins is not None and not isinstance(plugins, dict):
+        sys.exit(f"{path}: plugins is not a mapping -- nothing written. Fix it by hand.")
+    enabled = plugins.get("enabled") if plugins else None
+    if enabled is not None and not (isinstance(enabled, list)
+                                    and all(isinstance(name, str) for name in enabled)):
+        sys.exit(f"{path}: plugins.enabled is not a list of names -- nothing written. "
+                 f"Fix it by hand.")
     return raw, config
 
 
@@ -227,6 +246,13 @@ def render(data, label):
     return text
 
 
+def write_private(path, data):
+    """Write bytes to PATH, created 0600."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def write_yaml(path, text, raw):
     # Beside Hermes' own config backups, not beside config.yaml: thirty of
     # these had piled up at the top of ~/.hermes by December 2026 because
@@ -234,19 +260,30 @@ def write_yaml(path, text, raw):
     backup_dir = path.parent / "backups" / "config"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup = backup_dir / f"{path.name}.deploy.{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(path, backup)
+    # Both files are written first, under names nothing else reads: the
+    # backup from what was read and merged, not from a second look at the
+    # file, and under a name the pruning below does not match.
+    pending = backup_dir / f".{path.name}.pending"
+    tmp = path.with_suffix(".yaml.tmp")
+    try:
+        write_private(pending, raw)
+        write_private(tmp, text.encode())
+        # Hermes saves this file too (an approval answered "always", a
+        # plugin enabled from the dashboard). Replacing it with a merge of
+        # what was read a moment ago would silently undo that save. All
+        # that follows this check is two renames, and a run that stops
+        # here has not rotated a good backup out to make room for a copy
+        # of a file it then refuses to touch.
+        if path.read_bytes() != raw:
+            sys.exit(f"{path} changed while this was running -- nothing written, "
+                     f"run it again")
+        pending.replace(backup)
+        tmp.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
     for old in sorted(backup_dir.glob(f"{path.name}.deploy.*"))[:-BACKUP_KEEP]:
         old.unlink()
-    tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text(text)
-    os.chmod(tmp, 0o600)
-    # Hermes saves this file too (an approval answered "always", a plugin
-    # enabled from the dashboard). Replacing it with a merge of what was
-    # read a moment ago would silently undo that save.
-    if path.read_text() != raw:
-        tmp.unlink()
-        sys.exit(f"{path} changed while this was running -- nothing written, run it again")
-    tmp.replace(path)
     return backup
 
 
@@ -266,13 +303,11 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
         if key in overlay and isinstance(config.get(key), dict):
             config[key] = {}
     overlay = copy.deepcopy(overlay)
-    ensure_plugins = (overlay.get("plugins") or {}).pop("enabled", None) or []
+    wanted_plugins = (overlay.get("plugins") or {}).pop("enabled", None) or []
     if "plugins" in overlay and not overlay["plugins"]:
         del overlay["plugins"]
     deep_merge(config, overlay)
-    if ensure_plugins:
-        enabled = config.setdefault("plugins", {}).setdefault("enabled", [])
-        enabled.extend(name for name in ensure_plugins if name not in enabled)
+    ensure_plugins(config, wanted_plugins)
 
     # Hermes keeps this list sorted and rewrites it whenever an approval is
     # answered "always". Written in approvals.yaml's own order, every apply
