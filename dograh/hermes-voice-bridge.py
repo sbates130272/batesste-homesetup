@@ -23,22 +23,30 @@ Both POSTs need "Authorization: Bearer <BRIDGE_TOKEN>" and answer with
 
   answered  "say" is Hermes' answer, made fit to read aloud.
   pending   Hermes is still working; ask /result.
-  busy      /turn only: a different question came in while one is still
-            running. It was NOT passed on; "say" tells the caller so.
-  echo      /turn only: the "question" is the bridge's own voice coming
-            back through the caller's microphone. Not passed on; "say"
-            is one short sentence the first time and empty straight
-            after, so that the sentence does not become the next echo.
-            After that silence Dograh ends the call if the caller says
-            nothing for 35 seconds: a call that only hears itself ends.
+  busy      /turn only: something else came in while a question is still
+            running. It was NOT passed on, and the answer to the one in
+            progress is still to be collected with /result. "say" tells
+            the caller so, or is empty when what came in was a sentence
+            of the bridge's own back through the caller's microphone:
+            there is nothing to say to that.
+  echo      /turn only, with no question running: the "question" is the
+            bridge's own voice coming back through the caller's
+            microphone. Not passed on; "say" is one short sentence the
+            first time and empty straight after, so that the sentence
+            does not become the next echo. After that silence Dograh
+            ends the call if the caller says nothing for 35 seconds: a
+            call that only hears itself ends.
   failed    there is no answer: "say" gives the reason.
 
 One call has one question at a time. A /turn that repeats the question in
 progress waits on it, and one that repeats a question whose answer was
 never collected gets that answer (in live mode marked as the earlier one
-once it has waited a minute); neither asks Hermes twice. An answer is handed over once: it goes to the
-requests already waiting for it, and after that /result says there is
-nothing waiting, so an old answer is never read out as a new one.
+once it has waited a minute); neither asks Hermes twice. A failure that
+was never collected is given the same way, but in live mode only for a
+minute: after that the question is asked again. An answer is handed over
+once: it goes to the requests already waiting for it, and after that
+/result says there is nothing waiting, so an old answer is never read out
+as a new one.
 
 The call id is put into the request by Dograh itself, not by the model, so
 a question is found again by the call it belongs to and the model never
@@ -260,7 +268,9 @@ MAX_CLEAN = 4000     # of an answer, as much as is looked at to find them
 SAY_RATE = 15        # characters a second, roughly, when read out
 # An answer that reaches the caller later than this after it was ready, or
 # after the question was first asked and given up on, is said to be the
-# earlier one: "is it finished?" may have a different answer by now.
+# earlier one: "is it finished?" may have a different answer by now. A
+# failure nobody collected in that time is not said: the question is
+# asked again.
 FRESH_FOR = 60
 # The answer coming back through the microphone: a "question" that holds
 # most of what was just said, or the end of it, while it is being read
@@ -514,7 +524,10 @@ def without_images(text):
     image is "![", an alt text with no "]" or line break in it, "](", and
     the rest up to ")"."""
     out, at = [], 0
-    line_end = closing = -2         # where the line ends and its next "]" is, once looked up
+    # Where the line ends and where its next "]" is, each looked up once
+    # and kept, and whether any ")" is left at all: -2 is not looked up
+    # yet, -1 is none left.
+    line_end = closing = paren = -2
     while True:
         start = text.find("![", at)
         if start < 0:
@@ -526,7 +539,11 @@ def without_images(text):
             closing = -2
         if closing != -1 and closing < start + 2:
             closing = text.find("]", start + 2, line_end)
-        end = text.find(")", closing + 2) if closing >= 0 and text.startswith("](", closing) else -1
+        end = -1
+        if closing >= 0 and text.startswith("](", closing):
+            if paren != -1 and paren < closing + 2:
+                paren = text.find(")", closing + 2)
+            end = paren
         if end < 0:                 # "![" that opens no image: keep it and look further on
             out.append(text[at:start + 2])
             at = start + 2
@@ -623,10 +640,10 @@ def spoken(text, limit=MAX_SAY, more=MORE):
     limit -= len(notice)
     if not text:
         text = NOT_FOR_THE_EAR if there_was_something else NOTHING
-    elif capped and more and len(text) + len(more) <= limit:
-        text += more
     else:
-        text = fit(text, limit, more)
+        # After the cap there is always more, however little is left of
+        # what was inside it: MORE goes on first, and room is made for it.
+        text = fit(text + more if capped else text, limit, more)
     return text + notice
 
 
@@ -882,8 +899,12 @@ class Hermes:
                 settled()
                 if not whole:
                     raise Failed(TOO_LARGE, "the reply is over the size the bridge reads")
+                # Every answer is read with room for the prefix, which may
+                # be put on later: an answer nobody collected is marked
+                # when it is handed over, and cutting it then would cut
+                # off its closing notices.
+                say = self.read_answer(data, MAX_SAY - len(FIRST_ASKED))
                 replayed = bool(turn.first_asked) and time.time() - turn.first_asked > FRESH_FOR
-                say = self.read_answer(data, MAX_SAY - len(FIRST_ASKED) if replayed else MAX_SAY)
                 return FIRST_ASKED + say if replayed else say
             if status == 401:
                 fresh = read_hermes_key(self.env_path)
@@ -940,9 +961,12 @@ class Hermes:
 class Bridge:
     def __init__(self, token, answer, log_text, fresh_for=None):
         """ANSWER(turn, call) returns what to say, or raises Failed.
-        LOG_TEXT: whether words go into the log. FRESH_FOR: how long an
-        uncollected answer may be given to the same question asked again
-        (None: as long as it is remembered)."""
+        LOG_TEXT: whether words go into the log. FRESH_FOR: how long
+        what nobody collected is given as it is to the same question
+        asked again. After that an answer gets FIRST_ASKED before it,
+        for which ANSWER leaves room, and a failure is not given: the
+        question is asked again. (None: as it is, for as long as it is
+        remembered.)"""
         self.token = ("Bearer " + token).encode()
         self.answer = answer
         self.log_text = log_text
@@ -1057,10 +1081,11 @@ class Bridge:
                     return turn, None
                 if any(is_echo(message, sentence) for sentence in FIXED_SAYS):
                     # A filler coming back while Hermes works: nothing to
-                    # say about it, and the question in flight is still on.
+                    # say about it. Still "busy" and not "echo", so that
+                    # the answer to the question in flight is collected.
                     self.log(f"run={run} the bridge's own voice came back while a "
                              f"question is running: not passed on")
-                    return None, {"state": "echo", "say": ""}
+                    return None, {"state": "busy", "say": ""}
                 self.log(f"run={run} a different question while one is running: "
                          f"not passed on")
                 return None, BUSY
@@ -1078,19 +1103,28 @@ class Bridge:
                 return None, {"state": "echo", "say": "" if again else HEARD_MYSELF}
             if turn is not None and not turn.delivered \
                     and same_question(turn.message, message):
-                # The answer that was never collected is given, and said
-                # to be from the first asking if it has been lying there a
-                # while. Asking anew at this point would do an instruction
-                # a second time; asked once more after this, it is new.
-                if self.fresh_for is not None and now - turn.finished > self.fresh_for \
-                        and turn.state == "answered" and not turn.say.startswith(FIRST_ASKED):
-                    turn.say = FIRST_ASKED + fit(turn.say, MAX_SAY - len(FIRST_ASKED), MORE)
-                    self.log(f"run={run} the same question again: its answer has waited "
-                             f"{now - turn.finished:.0f}s and is given as the earlier one")
+                stale = self.fresh_for is not None and now - turn.finished > self.fresh_for
+                if stale and turn.state != "answered":
+                    # An old failure says nothing about now, and asking
+                    # again does nothing twice: where Hermes may still
+                    # have the question, its key was kept and is used
+                    # again below.
+                    self.log(f"run={run} the same question again: it failed "
+                             f"{now - turn.finished:.0f}s ago and is asked anew")
                 else:
-                    self.log(f"run={run} the same question again: its answer was waiting")
-                turn.waiters += 1
-                return turn, None
+                    # The answer that was never collected is given, and
+                    # said to be from the first asking if it has been
+                    # lying there a while. Asking anew at this point would
+                    # do an instruction a second time; asked once more
+                    # after this, it is new.
+                    if stale and not turn.say.startswith(FIRST_ASKED):
+                        turn.say = FIRST_ASKED + turn.say
+                        self.log(f"run={run} the same question again: its answer has waited "
+                                 f"{now - turn.finished:.0f}s and is given as the earlier one")
+                    else:
+                        self.log(f"run={run} the same question again: its answer was waiting")
+                    turn.waiters += 1
+                    return turn, None
             elif turn is not None and not turn.delivered:
                 self.log(f"run={run} an answer was never collected; dropped")
             turn = self.turns[run] = Turn(message)
@@ -1155,9 +1189,11 @@ class Bridge:
         return {"state": "pending", "say": STILL_WORKING}, None
 
     def sent(self, turn):
-        """The answer reached a request."""
+        """The answer reached a request, so it is handed over, whatever
+        not_sent() made of it for another request a moment before."""
         with self.lock:
             turn.handed += 1
+            turn.delivered = True
 
     def not_sent(self, run, turn):
         """The answer could not be sent to this request. If it reached no

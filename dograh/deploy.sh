@@ -163,8 +163,9 @@ else
     echo "    generating .env with fresh secrets..."
     if $DRY_RUN; then
         echo "[dry-run] write .env (mode 0600) with generated secrets"
-        # So that the rest of the dry run can read the compose file.
-        export TURN_SECRET=not-written-in-a-dry-run
+        # So that the rest of the dry run can read the compose files: these
+        # are the two they cannot be read without.
+        export OSS_JWT_SECRET=not-written-in-a-dry-run TURN_SECRET=not-written-in-a-dry-run
     else
         (
             umask 077
@@ -530,7 +531,10 @@ PY
     # What a call from behind a forward does, from inside the api
     # container: a credential made the way the api makes one, a relay
     # asked for with it, and a packet each way between that relay and the
-    # api's own address. The secret is used there and never printed.
+    # api's own address. The caller is held to its relayed address: left
+    # its own as well, the two ends pair up directly inside the container
+    # and the relay carries nothing, and the check passes against a relay
+    # that refuses every peer. The secret is used there and never printed.
     if docker compose exec -T api python - <<'PY' >/dev/null 2>&1
 import asyncio, base64, hashlib, hmac, os, time
 import aioice
@@ -541,7 +545,8 @@ password = base64.b64encode(hmac.new(os.environ["TURN_SECRET"].encode(), user.en
 
 async def main():
     caller = aioice.Connection(ice_controlling=True, turn_server=("turn", 3478),
-                               turn_username=user, turn_password=password, turn_transport="tcp")
+                               turn_username=user, turn_password=password, turn_transport="tcp",
+                               transport_policy=aioice.TransportPolicy.RELAY)
     api = aioice.Connection(ice_controlling=False)
     await caller.gather_candidates()
     await api.gather_candidates()

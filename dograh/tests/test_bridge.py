@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -87,13 +88,28 @@ check("nor one with no flag in it, nor code in a tilde fence",
       b.spoken("Run `systemctl restart nginx` or `shutdown now`.") == "Run a command or a command."
       and b.spoken("Here:\n~~~\nrm -r /srv\n~~~\nDone.") == "Here: Done.",
       b.spoken("Run `systemctl restart nginx` or `shutdown now`."))
+check("nor one whose first word goes on after a dot",
+      b.spoken("Then run `mkfs.ext4 /dev/sdb1` on it.") == "Then run a command on it.",
+      b.spoken("Then run `mkfs.ext4 /dev/sdb1` on it."))
 check("arithmetic keeps its stars and a link beside a footnote mark is not a picture",
       b.spoken("It is 2*3 and then 4*5.") == "It is 2*3 and then 4*5."
       and b.spoken("It works![1] Read [the guide](https://example.com/g) first.")
       == "It works![1] Read the guide first.")
+check("a picture's alt text does not run over a line end",
+      b.without_images("![a\n](b) and ![c](d)!") == "![a\n](b) and  !", b.without_images("![a\n](b) and ![c](d)!"))
 mostly_markup = b.spoken(("- [item](https://example.com/" + "a" * 300 + ")\n") * 40)
 check("an answer cut before it is cleaned still says there is more",
       mostly_markup.endswith(b.MORE) and len(mostly_markup) <= b.MAX_SAY, mostly_markup[-70:])
+check("and is cut between two lines, not inside one",
+      mostly_markup == " ".join(["item."] * 12) + b.MORE, mostly_markup[-70:])
+# One line of markup inside the cap that cleans to SIZE characters, and
+# more beyond the cap: at each size near MAX_SAY the rest is still spoken of.
+nearly_all = {size: b.spoken("[%s](https://example.com/%s)\n[more](https://example.com/%s)\nThe last line."
+                             % ("w" * (size - 1), "u" * 2500, "v" * 3000))
+              for size in range(b.MAX_SAY - 45, b.MAX_SAY + 5)}
+silent = [size for size, text in nearly_all.items()
+          if not text.endswith(b.MORE) or len(text) > b.MAX_SAY or "last line" in text]
+check("the same when what is inside the cap is nearly all that can be read out", not silent, silent)
 check("a long thought before the answer is not read out",
       b.spoken("<think>" + "x" * 6000 + "</think>The answer.") == "The answer."
       and b.spoken("\n" * 6000 + "Real answer.") == "Real answer.")
@@ -118,7 +134,8 @@ check("a star or a tilde that is not emphasis is left alone",
 began = time.time()
 for nasty in ("\n" * 40000 + "Done.", "-" * 20000 + " word", "a" + "_" * 20000 + "a",
               "![" * 20000, "<think>" * 8000, "![x](data:image/png;base64," + "A" * 5000000 + ") Done.",
-              "![" * 300000 + "\n](x)", "![a](b) " * 100000 + "Done."):
+              "![" * 300000 + "\n](x)", "![a](b) " * 100000 + "Done.", "![a](" * 300000,
+              "![a](x\n" * 200000):
     b.spoken(nasty)
 check("no answer takes long to clean", time.time() - began < 3, f"{time.time() - began:.1f}s")
 
@@ -168,7 +185,9 @@ check("this host's own addresses are told from others",
 # --------------------------------------------------- a stand-in for Hermes
 class FakeHermes:
     """Answers /v1/chat/completions from a script: `plan` is a list of
-    (status, body, seconds to wait first); the last entry repeats."""
+    (status, body, seconds to wait first); the last entry repeats. The
+    status "drop" takes the question and closes the connection with no
+    reply."""
 
     def __init__(self):
         self.requests = []          # (headers, body) of every POST
@@ -220,10 +239,22 @@ class FakeHermes:
                     self.end_headers()
                     self.wfile.write(b'{"choices": [')
                     return
+                if entry == "stall":            # a late head, then a body that stops
+                    time.sleep(0.4)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "500")
+                    self.end_headers()
+                    self.wfile.write(b'{"choices": [')
+                    time.sleep(1.5)
+                    return
                 status, reply, wait = entry
                 time.sleep(wait)
                 try:
-                    self.reply(status, reply)
+                    if status == "drop":
+                        self.close_connection = True
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    else:
+                        self.reply(status, reply)
                 except OSError:
                     pass            # the bridge stopped waiting
 
@@ -241,8 +272,12 @@ def said_ok(text, reason="stop", **extra):
                                    "finish_reason": reason}]}, **extra), 0
 
 
-def refusal(status, code):
-    return status, {"error": {"message": code, "code": code}}, 0
+def refusal(status, code, wait=0):
+    return status, {"error": {"message": code, "code": code}}, wait
+
+
+def dropped(wait=0):
+    return "drop", None, wait
 
 
 fake = FakeHermes()
@@ -353,10 +388,30 @@ with contextlib.redirect_stdout(log):
           ask(bridge, "60", "two")["say"] == b.STUCK and len(fake.requests) == asked and asked == before + 1)
 
     # 5. Too busy, for a while and for too long.
-    fake.plan = [refusal(429, "rate_limit_exceeded")] * 2 + [said_ok("Got there.")]
+    busy = refusal(429, "rate_limit_exceeded")
+    fake.plan = [busy] * 2 + [said_ok("Got there.")]
     check("a busy Hermes is tried again", ask(bridge, "70", "patience please now")["say"] == "Got there.")
-    fake.plan = [refusal(429, "rate_limit_exceeded")]
+    fake.plan = [refusal(409, "queue_full")] * 2 + [said_ok("Room now.")]
+    check("a full queue is waited out the same way, not taken for a stuck session",
+          ask(bridge, "70b", "queue up please now")["say"] == "Room now."
+          and ask(bridge, "70b", "and one more thing")["say"] == "Room now.")
+    fake.plan = [busy]
     check("and given up on in the end", ask(bridge, "71", "patience again please")["say"] == b.HERMES_BUSY)
+    keep, b.FRESH_FOR = b.FRESH_FOR, 0
+    fake.plan = [said_ok("Room for it now.")]
+    reply = ask(bridge, "71", "patience again please")
+    b.FRESH_FOR = keep
+    check("nothing ran then, so the same words afterwards are a first asking: a new key, and not marked",
+          reply["say"] == "Room for it now." and fake.keys()[-1] != fake.keys()[-2], reply)
+    start = len(fake.requests)
+    fake.plan = [refusal(500, "")]
+    ask(bridge, "71b", "do this once only please")
+    fake.plan = [busy]
+    ask(bridge, "71b", "do this once only please")
+    fake.plan = [said_ok("Once.")]
+    ask(bridge, "71b", "do this once only please")
+    check("being turned away at a later asking does not lose the key of an earlier one Hermes may have taken",
+          len(set(fake.keys()[start:])) == 1, len(set(fake.keys()[start:])))
 
     # 6. Saved across a restart: the same key finds it, however long the
     # restart takes within the deadline.
@@ -378,6 +433,48 @@ with contextlib.redirect_stdout(log):
     check("being busy after being away is given its own patience",
           ask(bridge, "75", "wait it out please")["say"] == "Through.")
     b.DOWN_WINDOW = keep
+
+    # 6b. The two kinds of trouble have a clock each, and a clock starts
+    # again after the other kind, after Hermes has saved the question, and
+    # after an attempt that held for a while. One window is short here
+    # and the other long, so that only the short one can run out.
+    away, gone, saved = refusal(503, "gateway_draining"), dropped(), refusal(503, "admission_queued")
+    keep = b.DOWN_WINDOW, b.BUSY_WINDOW
+    b.DOWN_WINDOW, b.BUSY_WINDOW = 3, 0.2
+    for run, between, name in (
+            ("76", gone, "being busy gets its patience anew after a spell of dropped connections"),
+            ("76b", away, "and after a spell of being away")):
+        fake.plan = [busy] + [between] * 4 + [busy, said_ok("Through again.")]
+        check(name, ask(bridge, run, "wait it out once more")["say"] == "Through again.")
+    start = len(fake.requests)
+    fake.plan = [saved, busy]
+    told = ask(bridge, "79", "restart and then be busy")["say"]
+    fake.plan = [said_ok("It ran once.")]
+    ask(bridge, "79", "restart and then be busy")
+    check("a question Hermes saved and then had no room for is Hermes' to run: the same key when asked again",
+          told == b.QUEUED and len(set(fake.keys()[start:])) == 1, told)
+    b.DOWN_WINDOW, b.BUSY_WINDOW = 0.2, 3
+    for run, plan, name in (
+            ("76c", [away] + [busy] * 4 + [away], "being away gets its patience anew after a spell of being busy"),
+            ("76d", [away] + [saved] * 4 + [away], "and after Hermes has said it saved the question"),
+            ("76e", [gone, dropped(0.3)], "an attempt that held for a while and was then dropped starts a new outage"),
+            ("76f", [away, refusal(503, "gateway_draining", 0.3)],
+             "and so does one that held before Hermes said it was away")):
+        fake.plan = plan + [said_ok("Back again.")]
+        check(name, ask(bridge, run, "wait for it to come back")["say"] == "Back again.")
+    # Given up on, with the question perhaps in Hermes' hands: the same
+    # words then go under the same key, so that nothing runs twice.
+    for run, trouble, name in (
+            ("77", gone, "a connection dropped after the question was sent may have left it with Hermes: same key again"),
+            ("78", away, "and so may a Hermes that only said it was away")):
+        start = len(fake.requests)
+        fake.plan = [trouble]
+        told = ask(bridge, run, "restart the gateway once")["say"]
+        fake.plan = [said_ok("Restarted once.")]
+        reply = ask(bridge, run, "restart the gateway once")
+        check(name, told == b.HERMES_DOWN and reply["say"] == "Restarted once."
+              and len(set(fake.keys()[start:])) == 1, (told, reply))
+    b.DOWN_WINDOW, b.BUSY_WINDOW = keep
 
     # 7. A turn longer than the bridge waits, then the same words again.
     fake.plan = [(200, said_ok("Late answer.")[1], 3)]
@@ -407,10 +504,30 @@ with contextlib.redirect_stdout(log):
     check("a reply that trickles in is not waited for past the deadline",
           reply["say"] == b.TIMED_OUT and time.time() - began < b.TURN_DEADLINE + 1.5,
           (reply, round(time.time() - began, 1)))
-    fake.plan = [said_ok("First."), said_ok("Second.")]
+    # The head comes after 0.4 s and the body then stops: 0.7 s is all the
+    # reply gets, not 0.7 s more from each read.
+    fake.plan = ["stall"]
+    began = time.time()
+    try:
+        stalled = hermes.request("POST", "/v1/chat/completions", 0.7,
+                                 {"Authorization": "Bearer " + fake.key}, b"{}")
+    except TimeoutError:
+        stalled = time.time() - began
+    check("nor is one that stops after a late head: the time allowed is for the whole reply",
+          isinstance(stalled, float) and stalled < 1.05, stalled)
+    # The first is given up on while Hermes works, as "Restart the thing"
+    # was: words would have left a key behind for the second to find.
+    keep, b.TURN_DEADLINE = b.TURN_DEADLINE, 1.2
+    fake.plan = [(200, said_ok("First.")[1], 2)]
     ask(bridge, "85", "...")
-    ask(bridge, "85", "!!!")
-    check("messages with no words in them never share a key", fake.keys()[-1] != fake.keys()[-2])
+    b.TURN_DEADLINE = keep
+    left_behind = dict(bridge.calls["85"].unsettled)
+    fake.plan = [said_ok("Second.")]
+    reply = ask(bridge, "85", "!!!")
+    check("messages with no words in them never share a key",
+          reply["say"] == "Second." and fake.keys()[-1] != fake.keys()[-2] and not left_behind
+          and fake.requests[-1][1]["messages"][1]["content"] == "!!!",
+          (reply, left_behind, fake.requests[-1][1]["messages"][1]["content"]))
     fake.plan = [(200, said_ok("Slow again.")[1], 3)]
     first = len(fake.requests)
     ask(bridge, "82", "Restart the backup job")
@@ -431,6 +548,10 @@ with contextlib.redirect_stdout(log):
     asked = len(fake.requests)
     check("a question at the end of a call is not sent, and the caller is told why",
           ask(late_bridge, "81", "one last thing")["say"] == b.NO_TIME and len(fake.requests) == asked)
+    late_bridge.calls["81b"] = b.Call("81b")
+    late_bridge.calls["81b"].first_seen = time.time() - b.CALL_LIMIT + 80
+    check("nor is one a minute before the bridge thinks the call ends: it began before the bridge heard of it",
+          ask(late_bridge, "81b", "one more last thing")["say"] == b.NO_TIME and len(fake.requests) == asked)
 
     # 9. The answer coming back through the microphone.
     fake.plan = [said_ok(ANSWER)]
@@ -460,16 +581,25 @@ with contextlib.redirect_stdout(log):
     asked = len(fake.requests)
     reply = ask(bridge, "94", "Hermes is still working on it")
     waiter.join()
-    check("a filler coming back while a question runs is an echo, not a second question",
-          reply == {"state": "echo", "say": ""} and len(fake.requests) == asked, reply)
+    check("a filler coming back while a question runs is turned away as busy, with nothing to say",
+          reply == {"state": "busy", "say": ""} and len(fake.requests) == asked, reply)
     reply = ask(bridge, "94", "There is no question waiting for an answer")
-    check("and so is any other sentence of the bridge's own", reply["state"] == "echo", reply)
+    check("and with no question running any sentence of the bridge's own is an echo",
+          reply["state"] == "echo", reply)
     fake.plan = [said_ok("", "cancelled")]
     ask(bridge, "92", "stop that")
     asked = len(fake.requests)
     check("a failure sentence coming back is not a question either",
           ask(bridge, "92", "Hermes was stopped before it finished that")["state"] == "echo"
           and len(fake.requests) == asked)
+    fake.plan = [said_ok(ANSWER)]
+    ask(bridge, "92b", "How did the backup go")
+    fake.plan = [said_ok("", "cancelled")]
+    ask(bridge, "92b", "stop that")
+    fake.plan = [said_ok("Yes, at ten.")]
+    reply = ask(bridge, "92b", "The backup finished at ten and the disk is at seventy percent")
+    check("once a failure sentence has been read out, it and not the answer before it is what can come back",
+          reply["say"] == "Yes, at ten.", reply)
     fake.plan = [said_ok("Short.")]
     ask(bridge, "93", "Give me a short answer")
     keep, b.ECHO_AFTER = b.ECHO_AFTER, -5
@@ -481,6 +611,11 @@ with contextlib.redirect_stdout(log):
 
     # 10. An answer nobody collected.
     quick, _ = live_bridge(fresh_for=0.3)
+    for run, answer in (("95c", said_ok("I changed the two files as asked. " * 19 + FOOTER)),
+                        ("95d", said_ok("Changed a file as asked now. " * 60, "length",
+                                        hermes={"error_code": "output_truncated"}))):
+        fake.plan = [answer]
+        quick.ask(run, "Edit the files")[0].done.wait(5)
     fake.plan = [said_ok("First look.")]
     turn, _ = quick.ask("95", "Is it finished")
     turn.done.wait(5)
@@ -488,14 +623,45 @@ with contextlib.redirect_stdout(log):
     again, _ = quick.ask("95", "is it finished?")
     check("the same question soon after gets the answer that was waiting",
           again is turn and len(fake.requests) == asked)
+    fake.plan = [refusal(502, "agent_incomplete")]
+    failed, _ = quick.ask("95b", "Is it done yet")
+    failed.done.wait(5)
+    asked = len(fake.requests)
+    check("or the failure that was",
+          quick.ask("95b", "is it done yet?")[0] is failed and len(fake.requests) == asked)
     time.sleep(0.4)
+    quick.ask("95", "Is it finished")       # two requests for it at once: marked by the first only
     reply = ask(quick, "95", "Is it finished")
-    check("later, it is still given, and said to be the earlier answer",
+    check("later, it is still given, and said once to be the earlier answer",
           reply["say"] == b.FIRST_ASKED + "First look." and len(fake.requests) == asked, reply)
     fake.plan = [said_ok("Second look.")]
     reply = ask(quick, "95", "Is it finished")
     check("and asked once more, it is asked anew", reply["say"] == "Second look."
           and len(fake.requests) == asked + 1, (reply, len(fake.requests) - asked))
+    fake.plan = [said_ok("Done now.")]
+    reply = ask(quick, "95b", "Is it done yet")
+    check("a failure nobody collected is not given that late: the question is asked again",
+          reply["say"] == "Done now." and len(fake.requests) == asked + 2, reply)
+    # Given up on while Hermes still worked, and the failure never
+    # collected: Hermes may hold the question, so its key goes with it.
+    keep = b.TURN_DEADLINE, b.FRESH_FOR
+    b.TURN_DEADLINE, b.FRESH_FOR = 1.2, 0.3
+    fake.plan = [(200, said_ok("Backup finished.")[1], 2)]
+    start = len(fake.requests)
+    quick.ask("95e", "Run the backup")[0].done.wait(5)
+    time.sleep(1.2)
+    fake.plan = [said_ok("Backup finished.")]
+    reply = ask(quick, "95e", "run the backup")
+    b.TURN_DEADLINE, b.FRESH_FOR = keep
+    check("one given up on while Hermes worked is asked again under its first key, not run twice",
+          len(set(fake.keys()[start:])) == 1 and reply["say"] == b.FIRST_ASKED + "Backup finished.",
+          (fake.keys()[start:], reply))
+    marked = [ask(quick, run, "Edit the files")["say"] for run in ("95c", "95d")]
+    check("a long answer given late still fits, with its closing notices whole and each said once",
+          all(say.startswith(b.FIRST_ASKED) and len(say) <= b.MAX_SAY for say in marked)
+          and marked[0].endswith(b.MORE + b.EDITS_FAILED) and marked[0].count(b.MORE) == 1
+          and marked[1].endswith(b.CUT_SHORT) and b.MORE not in marked[1],
+          [(len(say), say[-100:]) for say in marked])
 
     # 10c. Hermes not there for the whole first asking: nothing ran, so
     # the same words later are a first run and its answer a fresh one.
@@ -524,6 +690,42 @@ with contextlib.redirect_stdout(log):
     again = bridge.waiting("98")
     check("an answer that could not be sent is still there for the next request",
           again is turn and bridge.reply("98", "/result", again)[0]["say"] == "Kept for you.")
+    # Two requests wait on one answer and one of them has gone. The other
+    # got it, whichever of the two the bridge hears about first.
+    for run, order in (("98b", "the one that stayed"), ("98c", "the one that went")):
+        fake.plan = [said_ok("For whoever stayed.")]
+        turn, _ = bridge.ask(run, "Hold this for the two of us")
+        bridge.ask(run, "hold this for the two of us")
+        stayed, went = bridge.reply(run, "/turn", turn)[1], bridge.reply(run, "/turn", turn)[1]
+        if order == "the one that stayed":
+            bridge.sent(stayed)
+            bridge.not_sent(run, went)
+        else:
+            bridge.not_sent(run, went)
+            bridge.sent(stayed)
+        check(f"an answer that reached one of two requests is handed over ({order} known first)",
+              stayed is turn and went is turn and bridge.waiting(run) is None)
+
+    # The hand-over is marked before the lock is let go, so that a request
+    # arriving while the answer is being sent finds nothing waiting.
+    class Watched:
+        def __init__(self, lock, turn):
+            self.lock, self.turn, self.marked = lock, turn, []
+
+        def __enter__(self):
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            self.marked.append(self.turn.delivered)
+            return self.lock.__exit__(*exc)
+
+    fake.plan = [said_ok("Said once.")]
+    turn, _ = bridge.ask("98d", "Say this to one of us")
+    turn.done.wait(5)
+    watched = bridge.lock = Watched(bridge.lock, turn)
+    bridge.reply("98d", "/turn", turn)
+    bridge.lock = watched.lock
+    check("an answer is marked as handed over while the lock is still held", watched.marked == [True], watched.marked)
 
     # 10a. An answer that comes after the request waiting for it gave up.
     keep, b.LONG_POLL = b.LONG_POLL, 0.2
@@ -575,6 +777,29 @@ with contextlib.redirect_stdout(log):
           "secret question" not in script_log and "secret answer" not in script_log
           and fake.key not in script_log and "u" * 40 not in script_log and "27 chars" in script_log,
           script_log[-300:])
+
+    # The same start in this process, up to the point of serving, to see
+    # the bridge it makes.
+    made = {}
+
+    class Unserved:
+        def __init__(self, address, handler, bridge, *more):
+            made["bridge"] = bridge
+
+        def serve_forever(self):
+            pass
+
+    keep, b.Server = (b.Server, sys.argv), Unserved
+    sys.argv = [str(SCRIPT), "--live", "--hermes", fake.url, "--hermes-env", str(env)]
+    try:
+        with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
+            b.main()
+    except SystemExit as stopped:
+        made["stopped"] = stopped.code
+    finally:
+        b.Server, sys.argv = keep
+    check("the live bridge is started with the limit on how long an answer stays fresh",
+          getattr(made.get("bridge"), "fresh_for", None) == b.FRESH_FOR, made)
 
     # 11. Hermes not there at all.
     fake.server.shutdown()
@@ -652,23 +877,58 @@ with contextlib.redirect_stdout(log):
     check("which is handed over once", call("/result", {"run_id": "7"})[1]["state"] == "failed")
     check("another call sees nothing of it", call("/result", {"run_id": 8})[1]["state"] == "failed")
     b.LONG_POLL = 5
+
+    def gone(body):
+        """A /turn whose client asks and is gone, by a reset, before the
+        answer."""
+        data = json.dumps(body).encode()
+        with socket.create_connection(server.server_address) as sock:
+            sock.sendall(b"POST /turn HTTP/1.1\r\nAuthorization: Bearer " + b"s" * 40
+                         + b"\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+            time.sleep(0.1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    gone({"message": "Wait 1 second", "run_id": 10})
     first = {}
     worker = threading.Thread(target=lambda: first.update(reply=call("/turn", {"message": "Wait 1 second", "run_id": 9})))
     worker.start()
     time.sleep(0.3)
     check("a different question while one runs is not passed on",
           call("/turn", {"message": "something else", "run_id": 9})[1]["state"] == "busy")
+    gone({"message": "wait 1 second", "run_id": 9})
     joined = call("/turn", {"message": "wait 1 second.", "run_id": 9})
     worker.join()
     check("the same question again joins the first", joined == first["reply"] and joined[1]["state"] == "answered", joined)
     status, reply = call("/turn", {"message": "The stub waited one second and the code word is heron", "run_id": 9})
     check("the answer coming back is an echo over HTTP too",
           reply == {"state": "echo", "say": b.HEARD_MYSELF}, reply)
+    # The bridge has heard by now, or will in a moment, how each send went:
+    # two that reached their request, and one for each call that did not.
+    for _ in range(100):
+        if stub.turns["9"].handed == 2 and log.getvalue().count("the asker had gone") == 2:
+            break
+        time.sleep(0.05)
+    check("a send that failed because the asker had gone is on record",
+          log.getvalue().count("the asker had gone") == 2, log.getvalue().count("the asker had gone"))
+    check("an answer that reached the requests which stayed is not kept for the one that had gone",
+          call("/result", {"run_id": 9})[1] == {"state": "failed", "say": b.NOTHING_WAITING})
+    check("one whose only request had gone is still there for /result",
+          call("/result", {"run_id": 10})[1]
+          == {"state": "answered", "say": "The stub waited 1 seconds and the code word is heron."})
 
     # The peer check: this host is always let in; an address that is
     # neither this host's nor in --allow is not.
     check("this host is let in whatever --allow says", server.allowed("127.0.0.1"))
     check("an address outside --allow is refused", not server.allowed("198.51.100.9") and server.allowed("192.0.2.9"))
+    # A stranger makes the server look at its Docker network again, in the
+    # loop that accepts connections: briefly, and not for every stranger.
+    looks = []
+    keep, b.network_ranges = b.network_ranges, lambda name, patience=20: looks.append(patience) or server.allow
+    server.network, server.network_read = "a-network", time.time() - 60
+    refused = [server.verify_request(None, ("198.51.100.9", 1)) for _ in range(2)]
+    b.network_ranges, server.network = keep, None
+    check("a stranger is refused after one short look at the Docker network",
+          refused == [False, False] and len(looks) == 1 and looks[0] <= 5, (refused, looks))
 
 check("a refusal is logged", "refused:" in log.getvalue())
 

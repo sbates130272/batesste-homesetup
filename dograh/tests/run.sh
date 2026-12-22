@@ -66,7 +66,7 @@ fi
 # What it would send, with no network and no secrets.
 HOME="$T" python3 -B "$DOGRAH/hermes-voice-provision.py" --print-payloads > "$T/payloads.json"
 python3 - "$T/payloads.json" <<'PY' > "$T/payloads.out" 2>&1 || true
-import json, sys
+import json, re, sys
 d = json.load(open(sys.argv[1]))
 tools = {t["name"]: t["definition"] for t in d["tools"]}
 node = d["workflow_definition"]["nodes"][0]["data"]
@@ -87,6 +87,10 @@ checks = {
     "the prompt names both tools and every state the bridge returns":
         all(word in node["prompt"] for word in
             ("hermes_voice_ask", "hermes_voice_result", "answered", "failed", "pending", "busy", "echo")),
+    "it has the model collect the answer after pending and after busy, and not after an echo":
+        bool(re.search(r"If state is pending,[^.]*hermes_voice_result", node["prompt"])
+             and re.search(r"If state is busy,[^.]*if there is any[^.]*hermes_voice_result", node["prompt"])
+             and not re.search(r"If state is echo,[^.]*hermes_voice_result", node["prompt"])),
     "the token is a placeholder":
         d["credential"]["credential_data"]["token"] == "<BRIDGE_TOKEN>",
 }
