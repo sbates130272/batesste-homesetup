@@ -318,11 +318,22 @@ times.
 
 The [dograh](./dograh) folder runs [Dograh][ref-dograh], a self-hosted
 voice-agent platform, as a Docker Compose stack on the home server.
-Today it gives a browser on the tailnet a spoken conversation with a
-model on `snoc-strix`. The aim is to speak with Hermes itself, and a
-small bridge for that is being tried out in stub mode
-(`hermes-voice-bridge.py`). Phone calls placed by Hermes through the
-Hermes Talk plugin come after that, and need a carrier and a number.
+It gives a browser on the tailnet a spoken conversation, and through a
+small bridge (`hermes-voice-bridge.py`) that conversation is with
+Hermes: the agent on the call passes what was said to the bridge, the
+bridge asks Hermes' default agent, and the answer is read out. The
+voice line is at `https://dograh.fold-leaffish.ts.net/`, which sends
+the browser on to the voice agent's page in the Dograh UI. Phone
+calls placed by Hermes through the Hermes Talk plugin come after that,
+and need a carrier and a number.
+
+A voice call reaches Hermes with the tools it has in chat, the shell
+and file edits included, and nobody there to approve anything, by
+choice. Hermes runs a flagged command if its permanent approvals list
+covers it and refuses any other; its code-execution tool stays refused
+on a turn nobody attends unless `approvals.unattended_mode` is changed.
+The bridge's header says what else stands between a misheard sentence
+and a shell, and where to tighten it.
 
 The vendor's compose file is kept as upstream ships it, bar two
 scanner marks, and the local decisions are in an override beside it.
@@ -333,8 +344,16 @@ browser needs bind to loopback and reach the tailnet through
 HTTPS origin a microphone requires. Run the stack through `deploy.sh`,
 which also sets the image registry: it re-asserts the stack, those
 serve entries and the plugin's endpoint settings, and finishes by
-checking the path a browser actually takes. The two phone units are
-installed only once the plugin's secrets are entered and
+checking the path a browser actually takes. It installs the bridge as
+a user unit once the bridge has its token and Hermes has an API key;
+the Dograh side of the bridge (a credential, two tools and the
+workflow) is `hermes-voice-provision.py`, run by hand with a Dograh API
+key. That script also writes the one page behind the short address,
+which another small unit hands out. A browser that is not on the
+tailnet and reaches the stack through SSH forwards needs one more
+forward, `-L 3478:127.0.0.1:3478`, for a call's audio: a relay in the
+stack takes it over TCP there. The two phone units are installed
+only once the plugin's secrets are entered and
 `hermes talk phone setup` has switched Phone mode on.
 
 # Firefly III
