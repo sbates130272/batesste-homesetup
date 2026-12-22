@@ -90,15 +90,16 @@ missing. What has to exist before it runs, in order:
    ([it is not derived](#the-home-channel-is-not-derived)).
 4. **The `firefly` MCP server**: its script and a venv built from its
    `requirements.txt`, under `~/.hermes/workspace/mcp/`.
-5. **The three plugins** [`gateway.yaml`](./gateway.yaml) enables.
+5. **The Git-sourced plugins** [`gateway.yaml`](./gateway.yaml) enables.
    Enabling is not installing; `hermes plugins install <owner/repo>`
-   is. The revisions in use on 2026-12-10:
+   is. The pinned revisions:
 
    | Plugin | Source | Revision |
    | --- | --- | --- |
    | `hermes-talk` | `TheSmokeDev/hermes-talk` | `7dca8ba` |
    | `hermes-whatsapp-voice` | `ashwanthbalakrishnan5/hermes-whatsapp-voice` | `562572e` |
    | `hermes-mobile-app-connector` | `NousResearch/hermes-official-plugins` | `4dd02de` |
+   | `desktop-inbox` | `Nj07r/hermes-desktop-inbox` | `ffae81f` |
 
 6. **The dashboard login**: `dashboard.basic_auth` in `config.yaml`.
    See [Resetting the dashboard password](#resetting-the-dashboard-password).
