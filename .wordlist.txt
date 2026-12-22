@@ -65,6 +65,7 @@ datacenter
 datasource
 datasources
 dBm
+DB's
 DBs
 Dedup
 denylist
@@ -101,6 +102,7 @@ exporter
 exporters
 FHSA
 filesystem
+fpm
 GDDR
 geomap
 gfx
@@ -149,6 +151,7 @@ https
 hwmon
 Hyper
 IAM
+IANA
 icloud
 iCloud
 idempotently
@@ -250,6 +253,7 @@ passthrough
 PBKDF
 PCIe
 perf
+php
 PIDs
 pids
 pigz
@@ -260,6 +264,7 @@ Podman
 podman
 postinst
 ppp
+pre
 prometheus
 PromQL
 Promtail
@@ -329,6 +334,7 @@ subagents
 subdirectory
 sudo
 superblock
+sury
 symlink
 symlinks
 sysctl
@@ -350,6 +356,7 @@ timemachine
 timeseries
 Tizen
 TLS
+TODO
 tok
 tokenless
 toolset
@@ -362,6 +369,7 @@ TUI
 TXT
 UI
 UID
+uid
 UIDs
 UIs
 unallocated
