@@ -47,12 +47,22 @@ if grep -rq 'not-a-real-key' "$T"/*.out; then
 else
     ok "the key is never printed"
 fi
+rc=0; bridge --check-config --allow not-a-range > /dev/null 2>&1 || rc=$?
+[ "$rc" -eq 78 ] && ok "a bad --allow is a configuration error too" || fail "a bad --allow is a configuration error too (exit $rc)"
 rc=0; bridge --live --stub > /dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && ok "--live and --stub together are refused" || fail "--live and --stub together are refused"
 rc=0; bridge > /dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && ok "a mode has to be named" || fail "a mode has to be named"
 
 echo "== hermes-voice-provision.py"
+# The greeting is said by Dograh; the bridge has to know it to recognise it
+# coming back through a microphone.
+if [ "$(sed -n 's/^GREETING = //p' "$DOGRAH/hermes-voice-provision.py")" = \
+     "$(sed -n 's/^GREETING = //p' "$DOGRAH/hermes-voice-bridge.py")" ]; then
+    ok "the bridge and the agent have the same greeting"
+else
+    fail "the bridge and the agent have the same greeting"
+fi
 # What it would send, with no network and no secrets.
 HOME="$T" python3 -B "$DOGRAH/hermes-voice-provision.py" --print-payloads > "$T/payloads.json"
 python3 - "$T/payloads.json" <<'PY' > "$T/payloads.out" 2>&1 || true

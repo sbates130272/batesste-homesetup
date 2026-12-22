@@ -29,12 +29,14 @@ Both POSTs need "Authorization: Bearer <BRIDGE_TOKEN>" and answer with
             back through the caller's microphone. Not passed on; "say"
             is one short sentence the first time and empty straight
             after, so that the sentence does not become the next echo.
+            After that silence Dograh ends the call if the caller says
+            nothing for 35 seconds: a call that only hears itself ends.
   failed    there is no answer: "say" gives the reason.
 
 One call has one question at a time. A /turn that repeats the question in
 progress waits on it, and one that repeats a question whose answer was
-never collected gets that answer (in live mode only while it is fresh);
-neither asks Hermes twice. An answer is handed over once: it goes to the
+never collected gets that answer (in live mode marked as the earlier one
+once it has waited a minute); neither asks Hermes twice. An answer is handed over once: it goes to the
 requests already waiting for it, and after that /result says there is
 nothing waiting, so an old answer is never read out as a new one.
 
@@ -123,9 +125,10 @@ so restart it after the secrets file changes and run
 ./hermes-voice-provision.py again. Then open the workflow in the Dograh
 UI and start a web call:
 
-  - Call from a device whose browser can exchange UDP with this server: a
-    tailnet device, with the microphone allowed before the call starts. A
-    call that ends within five seconds with no greeting, and
+  - Call from a device whose browser has a path for the audio: a tailnet
+    device, or one behind SSH forwards that also forwards 3478 to the
+    stack's relay (see the README). Allow the microphone before the call
+    starts. A call that ends within five seconds with no greeting, and
     `audio_output_write_failed` / `call status: system_cancelled` in the
     Dograh log, never had a media path. It says nothing about the model.
   - Say each request and then stay quiet until the answer has been read
@@ -255,8 +258,9 @@ MAX_REPLY = 8 * 1024 * 1024   # an answer can carry an inlined picture
 MAX_SAY = 700        # characters read out: about 45 seconds
 MAX_CLEAN = 4000     # of an answer, as much as is looked at to find them
 SAY_RATE = 15        # characters a second, roughly, when read out
-# An answer nobody collected is given to the same question asked again only
-# this soon after it was ready. Later, "is it finished?" deserves a new look.
+# An answer that reaches the caller later than this after it was ready, or
+# after the question was first asked and given up on, is said to be the
+# earlier one: "is it finished?" may have a different answer by now.
 FRESH_FOR = 60
 # The answer coming back through the microphone: a "question" that holds
 # most of what was just said, or the end of it, while it is being read
@@ -312,6 +316,13 @@ EDITS_FAILED = " Some file edits failed; the details are in the Hermes session."
 # Said once when the bridge hears its own voice. Not said a second time in
 # a row: a sentence that comes back is the next echo.
 HEARD_MYSELF = "Sorry, I heard my own voice there. Go ahead."
+TOO_LONG = "That was too long to pass on."
+NO_CALL_ID = "The call could not be identified."
+NO_QUESTION = "I did not catch a question."
+# What the agent says when a call starts (GREETING in
+# hermes-voice-provision.py; tests/run.sh keeps the two the same). Dograh
+# says it, not the bridge, but through a speaker it comes back like the rest.
+GREETING = "Hermes voice line. What do you need?"
 
 UNITS = {word: n for n, word in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen "
@@ -458,7 +469,10 @@ def is_echo(message, said):
     if len(heard) < ECHO_MIN_WORDS or not answer:
         return False
     blocks = difflib.SequenceMatcher(None, heard, answer, autojunk=False).get_matching_blocks()
-    if sum(block.size for block in blocks) / len(answer) >= ECHO_SHARE:
+    # Only for an answer long enough to be told from a few shared words:
+    # the echo of a shorter one is under ECHO_MIN_WORDS itself.
+    if len(answer) >= ECHO_MIN_WORDS \
+            and sum(block.size for block in blocks) / len(answer) >= ECHO_SHARE:
         return True
     tail = [block for block in blocks if block.size and block.b + block.size == len(answer)]
     return bool(tail) and tail[0].size / len(heard) >= ECHO_TAIL
@@ -475,38 +489,79 @@ SILENT = {"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"}
 VERIFIER = "File-mutation verifier:"
 
 
-COMMAND_WORDS = ("sudo rm mv cp cat ls cd git docker systemctl journalctl ssh scp curl wget "
-                 "chmod chown kill apt pip python python3 bash sh echo sed awk grep find tar "
-                 "tailscale hermes make npm kubectl").split()
+COMMAND_WORDS = set(
+    "sudo su rm rmdir mv cp ln cat tee touch mkdir ls cd dd shred truncate wipefs mkfs fdisk "
+    "parted mount umount git gh docker podman kubectl helm systemctl service journalctl "
+    "crontab shutdown reboot poweroff halt kill pkill killall ssh scp rsync curl wget chmod "
+    "chown chgrp usermod passwd apt dnf yum snap brew pip uv python python3 node npm npx yarn "
+    "cargo go make cmake bash sh zsh env export source nohup xargs echo sed awk grep find tar "
+    "ip iptables nft ufw tailscale hermes ansible ansible-playbook terraform".split())
 
 
 def is_command(span):
     """Whether text between backticks is a command line, as opposed to a
     name, a path or a value: it has a flag or a shell operator, or it
-    starts with a command and goes on."""
+    starts with a command and goes on. A list of command words, so a
+    command it does not know is read out; nothing here is enforcement."""
     words = span.split()
     return bool(re.search(r"(?:^|\s)-{1,2}[A-Za-z]|[|;&<>]|\$\(", span)
-                or (len(words) > 1 and words[0] in COMMAND_WORDS))
+                or (len(words) > 1 and words[0].split(".")[0] in COMMAND_WORDS))
 
 
 def without_images(text):
     """TEXT with markdown images taken out, in one pass: an inlined picture
-    is megabytes of base64, and a pattern would walk it more than once."""
+    is megabytes of base64, and a pattern would walk it more than once. An
+    image is "![", an alt text with no "]" or line break in it, "](", and
+    the rest up to ")"."""
     out, at = [], 0
+    line_end = closing = -2         # where the line ends and its next "]" is, once looked up
     while True:
         start = text.find("![", at)
-        middle = text.find("](", start + 2) if start >= 0 else -1
-        end = text.find(")", middle + 2) if middle >= 0 else -1
-        if end < 0 or "\n" in text[start:middle]:
-            if start >= 0 and end >= 0:      # "![" that opens no image: keep going after it
-                out.append(text[at:start + 2])
-                at = start + 2
-                continue
+        if start < 0:
+            out.append(text[at:])
+            return "".join(out)
+        if line_end < start:        # a new line: look both up again, once
+            line_end = text.find("\n", start)
+            line_end = len(text) if line_end < 0 else line_end
+            closing = -2
+        if closing != -1 and closing < start + 2:
+            closing = text.find("]", start + 2, line_end)
+        end = text.find(")", closing + 2) if closing >= 0 and text.startswith("](", closing) else -1
+        if end < 0:                 # "![" that opens no image: keep it and look further on
+            out.append(text[at:start + 2])
+            at = start + 2
+            continue
+        out.append(text[at:start])
+        out.append(" ")
+        at = end + 1
+
+
+def without_thinking(text):
+    """TEXT with <think>...</think> blocks taken out, in one pass."""
+    out, at, lowered = [], 0, text.lower()
+    while True:
+        start = lowered.find("<think>", at)
+        end = lowered.find("</think>", start) if start >= 0 else -1
+        if end < 0:
             out.append(text[at:])
             return "".join(out)
         out.append(text[at:start])
         out.append(" ")
-        at = end + 1
+        at = end + len("</think>")
+
+
+def fit(text, limit, more):
+    """TEXT cut at a sentence end so that, with MORE after it, it is no
+    longer than LIMIT. Unchanged if it fits already."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - len(more)]
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s|\Z)", cut)]
+    if ends and ends[-1] >= limit // 3:
+        cut = cut[:ends[-1]]
+    else:
+        cut = cut[:-1].rsplit(" ", 1)[0].rstrip(",;:") + "."
+    return cut + more
 
 
 def spoken(text, limit=MAX_SAY, more=MORE):
@@ -515,21 +570,26 @@ def spoken(text, limit=MAX_SAY, more=MORE):
     LIMIT, with MORE to say that it was. A command line in backticks is
     replaced; a name or a path in backticks is read."""
     there_was_something = bool(text.strip())
-    text = without_images(text.replace("\r\n", "\n").replace("\r", "\n"))
+    text = without_thinking(without_images(text.replace("\r\n", "\n").replace("\r", "\n")))
     edits_failed = VERIFIER in text
     if edits_failed:
         text = text[:text.index(VERIFIER)]
         there_was_something = bool(text.strip())
-    # Fenced code out, then no more than MAX_CLEAN characters: only
-    # MAX_SAY are read, and the patterns below are not all linear.
+    # Fenced code out, then no more than MAX_CLEAN characters, in whole
+    # lines: only MAX_SAY are read, and the patterns below are not all
+    # linear. What is left out by that is said to be left out.
     kept, fenced = [], False
     for line in text.split("\n"):
         if re.match(r"\s*(```|~~~)", line):
             fenced = not fenced
         elif not fenced:
             kept.append(line)
-    text = CONTROL.sub(" ", "\n".join(kept)[:MAX_CLEAN])
-    text = re.sub(r"<think>.*?</think>", " ", text, flags=re.S | re.I)
+    text = "\n".join(kept).lstrip()
+    capped = len(text) > MAX_CLEAN
+    if capped:
+        text = text[:MAX_CLEAN]
+        text = text[:text.rfind("\n")] if "\n" in text else text
+    text = CONTROL.sub(" ", text)
     text = re.sub(r"\[([^\]\n]+)\]\([^)\n]*\)", r"\1", text)            # a link keeps its text
     text = re.sub(r"(?m)^[ \t]*MEDIA:\S+[ \t]*$", " ", text)
     text = re.sub(r"MEDIA:\S+", "a file", text)
@@ -545,8 +605,9 @@ def spoken(text, limit=MAX_SAY, more=MORE):
         if "|" in line:
             line = ", ".join(cell.strip() for cell in line.strip().strip("|").split("|")
                              if cell.strip())
-        # Emphasis marks go; a star or a tilde that is not one stays.
-        line = re.sub(r"(\*{1,3}|~~|__)(?=\S)(.+?)(?<=\S)\1", r"\2", line)
+        # Emphasis marks go; a star, a tilde or an underscore inside a
+        # word or a number is not one and stays.
+        line = re.sub(r"(?<![\w*])(\*{1,3}|~~|__)(?=\S)(.+?)(?<=\S)\1(?![\w*])", r"\2", line)
         line = re.sub(r"(?<![\w*])_(?=\S)(.+?)(?<=\S)_(?![\w*])", r"\1", line)
         line = " ".join(UNSPOKEN.sub("", line.replace("`", "")).split())
         if not line:
@@ -562,14 +623,10 @@ def spoken(text, limit=MAX_SAY, more=MORE):
     limit -= len(notice)
     if not text:
         text = NOT_FOR_THE_EAR if there_was_something else NOTHING
-    elif len(text) > limit:
-        cut = text[:limit - len(more)]
-        ends = [m.end() for m in re.finditer(r"[.!?](?=\s|\Z)", cut)]
-        if ends and ends[-1] >= limit // 3:
-            cut = cut[:ends[-1]]
-        else:
-            cut = cut[:-1].rsplit(" ", 1)[0].rstrip(",;:") + "."
-        text = cut + more
+    elif capped and more and len(text) + len(more) <= limit:
+        text += more
+    else:
+        text = fit(text, limit, more)
     return text + notice
 
 
@@ -640,6 +697,7 @@ class Turn:
         self.state = "pending"
         self.say = ""
         self.delivered = False
+        self.handed = 0           # requests the answer was sent to
         self.waiters = 0
 
 
@@ -659,7 +717,9 @@ class Hermes:
     def request(self, method, path, timeout, headers=None, body=None):
         """(status, body, whole): WHOLE is False when the body is shorter
         than Hermes said it would be or longer than MAX_REPLY. TIMEOUT
-        bounds the whole exchange, not each read."""
+        bounds the wait for the reply's head and, as a whole, the reading
+        of its body; a head that arrives a byte at a time is not bounded
+        beyond each read."""
         deadline = time.time() + timeout
         connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
@@ -721,8 +781,9 @@ class Hermes:
         return code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", code) else ""
 
     @staticmethod
-    def read_answer(data):
-        """What to say for a 200 reply, or Failed."""
+    def read_answer(data, limit=MAX_SAY):
+        """What to say for a 200 reply, in at most LIMIT characters, or
+        Failed."""
         try:
             body = json.loads(data)
             choice = body["choices"][0]
@@ -739,9 +800,9 @@ class Hermes:
         if reason == "length" and isinstance(details, dict) \
                 and details.get("error_code") == "output_truncated":
             # One closing sentence, and room for it.
-            say = spoken(content, MAX_SAY - len(CUT_SHORT), more="")
+            say = spoken(content, limit - len(CUT_SHORT), more="")
             return say if say in (NOTHING, NOT_FOR_THE_EAR) else say + CUT_SHORT
-        return spoken(content)
+        return spoken(content, limit)
 
     def answer(self, turn, call):
         """Ask Hermes TURN's question for CALL and return what to say."""
@@ -763,12 +824,24 @@ class Hermes:
         # under the same key, so that they are not done twice. The keys
         # are in this process only: after a restart of the bridge a
         # question still running in Hermes is a new one if asked again.
+        # A message with no words in it is never "the same words".
         words = tuple(bare_words(turn.message))
-        call.unsettled.setdefault(words, (turn.key, turn.message, turn.started))
-        down_since = busy_since = None
+        new_here = bool(words) and words not in call.unsettled
+        if words:
+            call.unsettled.setdefault(words, (turn.key, turn.message, turn.started))
+        # Whether Hermes may have taken the question. If every attempt was
+        # turned away before that (nothing listening, too busy), nothing is
+        # running and there is nothing for the same words to rejoin.
+        maybe_taken = False
+        down_since = busy_since = None      # one clock for "not there", one for "too busy"
         key_reread = queued = False
 
+        def settled():
+            call.unsettled.pop(words, None)
+
         def given_up(say, reason):
+            if new_here and not maybe_taken:
+                settled()
             if queued:      # Hermes has it and will run it: say that, not "ask again"
                 return Failed(QUEUED, reason + ", after admission_queued")
             return Failed(say, reason)
@@ -776,6 +849,7 @@ class Hermes:
         while True:
             left = deadline - time.time()
             if left < 1:
+                maybe_taken = maybe_taken or queued
                 raise given_up(TIMED_OUT, "the deadline passed")
             began = time.time()
             try:
@@ -788,61 +862,78 @@ class Hermes:
                 if not whole and len(data) <= MAX_REPLY:
                     raise ConnectionError("the reply was cut off")
             except TimeoutError:
-                raise given_up(TIMED_OUT, "the deadline passed") from None
+                # Held open to the deadline: Hermes has it and is at work.
+                raise Failed(TIMED_OUT, "the deadline passed") from None
             except (OSError, http.client.HTTPException) as exc:
                 now = time.time()
+                if not isinstance(exc, ConnectionRefusedError):
+                    maybe_taken = True      # it was sent, or may have been
                 if now - began > 2 * RETRY_EVERY:
                     down_since = None       # it held for a while: a new outage
                 down_since = down_since or now
+                busy_since = None
                 if now - down_since >= DOWN_WINDOW:
                     raise given_up(HERMES_DOWN, type(exc).__name__) from None
                 time.sleep(max(0, min(RETRY_EVERY, deadline - now)))
                 continue
-            down_since = None
             code = self.error_code(data)
             if status == 200:
                 # Hermes has said how the turn ended, whichever way.
-                call.unsettled.pop(words, None)
+                settled()
                 if not whole:
                     raise Failed(TOO_LARGE, "the reply is over the size the bridge reads")
-                say = self.read_answer(data)
-                if turn.first_asked and time.time() - turn.first_asked > FRESH_FOR:
-                    say = FIRST_ASKED + say     # Hermes replayed an earlier run
-                return say
+                replayed = bool(turn.first_asked) and time.time() - turn.first_asked > FRESH_FOR
+                say = self.read_answer(data, MAX_SAY - len(FIRST_ASKED) if replayed else MAX_SAY)
+                return FIRST_ASKED + say if replayed else say
             if status == 401:
                 fresh = read_hermes_key(self.env_path)
                 if fresh and fresh != self.key and not key_reread:
                     self.key, key_reread = fresh, True
                     continue
-                call.unsettled.pop(words, None)
+                settled()
                 raise Failed(KEY_REFUSED, "401")
             if status == 503 and code == "admission_queued":
                 # Hermes is restarting and has saved the question: it runs
                 # once, when Hermes is back, and this key finds it again.
-                queued = True
+                queued = maybe_taken = True
+                down_since = busy_since = None
                 time.sleep(max(0, min(QUEUED_RETRY, deadline - time.time())))
                 continue
-            if status in (429, 503) or (status == 409 and code == "queue_full"):
+            if status == 503:
+                # Draining, or its store is away: it may have the question.
                 now = time.time()
+                maybe_taken = True
                 if now - began > 2 * RETRY_EVERY:
-                    busy_since = None
+                    down_since = None
+                down_since = down_since or now
+                busy_since = None
+                if now - down_since >= DOWN_WINDOW:
+                    raise given_up(HERMES_DOWN, f"503 {code}")
+                time.sleep(max(0, min(RETRY_EVERY, deadline - now)))
+                continue
+            if status == 429 or (status == 409 and code == "queue_full"):
+                now = time.time()
                 busy_since = busy_since or now
-                down = status == 503
-                if now - busy_since >= (DOWN_WINDOW if down else BUSY_WINDOW):
-                    raise given_up(HERMES_DOWN if down else HERMES_BUSY, f"{status} {code}")
+                down_since = None
+                if now - busy_since >= BUSY_WINDOW:
+                    raise given_up(HERMES_BUSY, f"{status} {code}")
                 time.sleep(max(0, min(RETRY_EVERY, deadline - now)))
                 continue
             if status == 409:
                 # unknown_execution, not_found, permission_denied,
                 # admission_conflict: nothing more will get through on
                 # this session.
-                call.unsettled.pop(words, None)
+                settled()
                 call.stuck = True
                 raise Failed(STUCK, f"409 {code}")
             if status < 500 or (status == 502 and code == "agent_incomplete"):
-                call.unsettled.pop(words, None)     # refused, or ran and failed
-            # Any other 5xx can come after the question was admitted: the
-            # key is kept, so the same words find that turn again.
+                # Refused, or it ran and failed: Hermes has said so, and
+                # the same words asked again are a new question.
+                settled()
+                raise Failed(TURN_FAILED, f"{status} {code}")
+            # Any other 5xx can come after the question was taken: the key
+            # is kept, so the same words find that turn again.
+            maybe_taken = True
             raise given_up(TURN_FAILED, f"{status} {code}")
 
 
@@ -964,6 +1055,12 @@ class Bridge:
                     self.log(f"run={run} the same question again: waiting on the first")
                     turn.waiters += 1
                     return turn, None
+                if any(is_echo(message, sentence) for sentence in FIXED_SAYS):
+                    # A filler coming back while Hermes works: nothing to
+                    # say about it, and the question in flight is still on.
+                    self.log(f"run={run} the bridge's own voice came back while a "
+                             f"question is running: not passed on")
+                    return None, {"state": "echo", "say": ""}
                 self.log(f"run={run} a different question while one is running: "
                          f"not passed on")
                 return None, BUSY
@@ -972,22 +1069,34 @@ class Bridge:
                 # the sentence itself would keep coming back.
                 again = call.echo_refused is not None and now - call.echo_refused_at <= 30
                 call.echo_refused, call.echo_refused_at = message, now
+                # Silence the second time breaks the loop, at a price: with
+                # nothing said after a tool call, Dograh ends the call if
+                # the caller says nothing for 35 seconds.
                 self.log(f"run={run} the bridge's own voice came back as a question "
-                         f"({self.shown(message)}): not passed on")
+                         f"({self.shown(message)}): not passed on"
+                         + (", and answered with silence this time" if again else ""))
                 return None, {"state": "echo", "say": "" if again else HEARD_MYSELF}
             if turn is not None and not turn.delivered \
                     and same_question(turn.message, message):
-                if self.fresh_for is None or now - turn.finished <= self.fresh_for:
+                # The answer that was never collected is given, and said
+                # to be from the first asking if it has been lying there a
+                # while. Asking anew at this point would do an instruction
+                # a second time; asked once more after this, it is new.
+                if self.fresh_for is not None and now - turn.finished > self.fresh_for \
+                        and turn.state == "answered" and not turn.say.startswith(FIRST_ASKED):
+                    turn.say = FIRST_ASKED + fit(turn.say, MAX_SAY - len(FIRST_ASKED), MORE)
+                    self.log(f"run={run} the same question again: its answer has waited "
+                             f"{now - turn.finished:.0f}s and is given as the earlier one")
+                else:
                     self.log(f"run={run} the same question again: its answer was waiting")
-                    turn.waiters += 1
-                    return turn, None
-                self.log(f"run={run} the same question again: its answer is "
-                         f"{now - turn.finished:.0f}s old, asking anew")
+                turn.waiters += 1
+                return turn, None
             elif turn is not None and not turn.delivered:
                 self.log(f"run={run} an answer was never collected; dropped")
             turn = self.turns[run] = Turn(message)
             turn.waiters = 1
-            earlier = call.unsettled.get(tuple(bare_words(message)))
+            words = tuple(bare_words(message))
+            earlier = call.unsettled.get(words) if words else None
             if earlier:
                 # Asked before and never settled: the same key and the same
                 # words, so that Hermes joins that turn and does not run a
@@ -1045,10 +1154,17 @@ class Bridge:
         self.log(f"run={run} {what} -> pending after {time.time() - turn.started:.0f}s")
         return {"state": "pending", "say": STILL_WORKING}, None
 
-    def not_sent(self, run, turn):
-        """The answer could not be sent after all: it is still waiting."""
+    def sent(self, turn):
+        """The answer reached a request."""
         with self.lock:
-            turn.delivered = False
+            turn.handed += 1
+
+    def not_sent(self, run, turn):
+        """The answer could not be sent to this request. If it reached no
+        other either, it is still waiting."""
+        with self.lock:
+            if turn.handed == 0:
+                turn.delivered = False
         self.log(f"run={run} the answer could not be sent: the asker had gone")
 
 
@@ -1059,7 +1175,8 @@ UNREACHABLE = "Hermes could not be reached."
 # any of them coming back as a "question" is the microphone.
 FIXED_SAYS = (HERMES_DOWN, KEY_REFUSED, TURN_FAILED, TIMED_OUT, HERMES_BUSY, STUCK, STOPPED,
               NOTHING, NOT_FOR_THE_EAR, TOO_LARGE, QUEUED, NO_TIME, NO_ANSWER,
-              NOTHING_WAITING, STILL_WORKING, HEARD_MYSELF, BUSY["say"], UNREACHABLE)
+              NOTHING_WAITING, STILL_WORKING, HEARD_MYSELF, TOO_LONG, NO_CALL_ID,
+              NO_QUESTION, GREETING, BUSY["say"], UNREACHABLE)
 
 
 def handler_for(bridge, mode):
@@ -1145,7 +1262,7 @@ def handler_for(bridge, mode):
             except ValueError:
                 length = -1
             if not 0 < length <= MAX_BODY:
-                self.failed(413, "That was too long to pass on.")
+                self.failed(413, TOO_LONG)
                 return
             try:
                 data = self.rfile.read(length)
@@ -1161,7 +1278,7 @@ def handler_for(bridge, mode):
             if isinstance(run, int) and not isinstance(run, bool):
                 run = str(run)
             if not isinstance(run, str) or not RUN_ID_RE.match(run):
-                self.failed(400, "The call could not be identified.")
+                self.failed(400, NO_CALL_ID)
                 return
             if self.path == "/result":
                 bridge.log(f"run={run} result")
@@ -1169,7 +1286,7 @@ def handler_for(bridge, mode):
             else:
                 message = body.get("message")
                 if not isinstance(message, str) or not message.strip():
-                    self.failed(400, "I did not catch a question.", run=run)
+                    self.failed(400, NO_QUESTION, run=run)
                     return
                 turn, at_once = bridge.ask(run, message.strip()[:MAX_MESSAGE])
                 if turn is None:
@@ -1183,6 +1300,8 @@ def handler_for(bridge, mode):
                 if handed_over is not None:
                     bridge.not_sent(run, handed_over)
                 raise
+            if handed_over is not None:
+                bridge.sent(handed_over)
 
     return Handler
 
