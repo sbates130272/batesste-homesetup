@@ -116,9 +116,70 @@ cases = {
 }
 results = {}
 for name, answer in cases.items():
-    m.get_llm_title = lambda title, answer=answer: answer
+    m.get_llm_title = lambda title, home=None, answer=answer: answer
     results[name] = m.clamp_title("Can you take a look at the " + long_words + " problem")
+
+# Every agent has its own home, and Hermes says which one a call is for.
+# The hook has to ask, and act on that home, not on ~/.hermes.
+import pathlib
+root = pathlib.Path("/srv/hermes-home")
+fake = types.ModuleType("hermes_constants")
+fake.get_hermes_home = lambda: root / "profiles" / "coder"
+sys.modules["hermes_constants"] = fake
+in_profile = m.hermes_home()
+fake.get_hermes_home = lambda: root
+in_default = m.hermes_home()
 checks = {
+    "the hook asks Hermes which agent's home it is in":
+        in_profile == root / "profiles" / "coder" and in_default == root,
+    "a profile's sessions are renamed with -p <name>":
+        m.profile_args(in_profile) == ["-p", "coder"],
+    "the default agent's are renamed with no flag": m.profile_args(in_default) == [],
+    "each agent keeps its own record of clamped sessions":
+        m.clamped_sessions(in_profile) is not m.clamped_sessions(in_default),
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+
+# The whole hook, against a scratch profile home: a session with a long
+# title in that profile's own state.db, the rename command captured.
+import json, os, sqlite3
+home = pathlib.Path(os.environ["HOME"]) / "fleet" / "profiles" / "coder"
+(home / "logs").mkdir(parents=True)
+db = sqlite3.connect(home / "state.db")
+db.execute("create table sessions (id text primary key, title text)")
+db.execute("insert into sessions values ('s1', 'Review the repository code and explain the deploy')")
+db.commit(); db.close()
+fake.get_hermes_home = lambda: home
+ran = []
+m.subprocess.run = lambda cmd, **kw: (ran.append(cmd), types.SimpleNamespace(returncode=0))[1]
+m.time.sleep = lambda s: None
+m.get_llm_title = lambda title, home=None: "repository deploy review"
+threads = []
+real_thread = m.threading.Thread
+m.threading.Thread = lambda **kw: (threads.append(real_thread(**kw)), threads[-1])[1]
+m.on_session_start(session_id="s1", model="x", platform="gateway")
+fake.get_hermes_home = lambda: root          # the caller's context is gone by the time the thread runs
+for t in threads:
+    t.join(10)
+fake.get_hermes_home = lambda: home
+m.on_session_start(session_id="s1")            # a second start of a clamped session does nothing
+# An agent whose state.db cannot be read: the worker gives up quietly.
+fake.get_hermes_home = lambda: home.parent / "nowhere"
+m.on_session_start(session_id="s2")
+for t in threads:
+    t.join(10)
+cmd = ran[0] if ran else []
+checks = {
+    "the title is read from that agent's own state.db, and renamed there":
+        cmd[:5] == ["hermes", "-p", "coder", "sessions", "rename"] and cmd[5] == "s1",
+    "the new title is the clamped one":
+        len(cmd) == 7 and cmd[6].startswith("repository-deploy-review-") and len(cmd[6]) <= 28,
+    "the session is recorded as done in that agent's home":
+        json.loads((home / "session-title-clamp.json").read_text()) == ["s1"],
+    "a clamped session is not renamed twice": len(ran) == 1 and len(threads) == 2,
+    "an unreadable state.db renames nothing and leaves nothing in flight":
+        len(ran) == 1 and not m.in_flight,
     "every clamped title fits 28 characters": all(len(r) <= 28 for r in results.values()),
     "every clamped title carries the suffix": all(m.CLAMPED_RE.match(r) for r in results.values()),
     "three short words are all kept": results["short words"].startswith("zot-retention-policy-"),
