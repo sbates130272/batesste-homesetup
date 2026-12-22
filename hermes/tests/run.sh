@@ -268,9 +268,10 @@ grep -q '^FAIL\|Traceback' "$T/clamp.out" && FAILED=1
 [ -s "$T/clamp.out" ] || fail "title clamp assertions ran"
 
 echo "== check-plugins.py"
-# A scratch Hermes home with a default agent and one profile, and a small
-# manifest: `core` for the default agent, `everywhere` (source: local)
-# for every agent, `known` ignored.
+# A scratch Hermes home with a default agent and one profile, a
+# models.yaml that declares that profile, and a small manifest: `core` for
+# the default agent, `everywhere` (source: local) for every agent, `known`
+# ignored.
 P="$T/plugins-home"
 M="$T/plugins-manifest"
 mkdir -p "$P/plugins/core" "$P/plugins/everywhere" "$P/profiles/bot/plugins/everywhere" \
@@ -298,10 +299,13 @@ echo '{"core": {"catalog": {"name": "hermes-core", "sha": "aaaaaaaaaaaaaaaaaaaaa
     > "$P/plugins/.install-metadata.json"
 printf 'plugins:\n  enabled: [core, everywhere, known]\n  disabled: []\n' > "$P/config.yaml"
 printf 'plugins:\n  enabled: [everywhere, known]\n' > "$P/profiles/bot/config.yaml"
-plugcheck() { "$HERMES/check-plugins.py" --home "$P" --manifest "$M/plugins.yaml" "$@"; }
+printf 'profile_overrides:\n  bot: {}\n' > "$M/models.yaml"
+plugcheck() { "$HERMES/check-plugins.py" --home "$P" --manifest "$M/plugins.yaml" \
+    --models "$M/models.yaml" "$@"; }
 
 plugcheck > "$T/pc-ok.out" 2>&1 && ok "a healthy home passes" || { fail "a healthy home passes"; sed 's/^/        /' "$T/pc-ok.out"; }
 expect "every agent is checked"              'bot: 1 of 1 needed plugins' "$T/pc-ok.out"
+expect "the ok line names what it counted"   '\[ ok \] default: 2 of 2 needed plugins installed and enabled: core, everywhere' "$T/pc-ok.out"
 if grep -q 'known' "$T/pc-ok.out"; then fail "an ignored plugin is never reported"; else ok "an ignored plugin is never reported"; fi
 
 # The 2026-12-20 failure: plugins.enabled emptied, the files intact.
@@ -313,7 +317,19 @@ expect "another agent is unaffected"         '\[ ok \] bot:' "$T/pc-lost.out"
 # Disabled wins over enabled, so a name in both lists is off.
 printf 'plugins:\n  enabled: [core, everywhere]\n  disabled: [core]\n' > "$P/config.yaml"
 plugcheck > "$T/pc-dis.out" 2>&1 && fail "a plugin in plugins.disabled fails" || ok "a plugin in plugins.disabled fails"
-expect "the remedy is the enable command"    'hermes plugins enable core' "$T/pc-dis.out"
+expect "the remedy is the enable command, by name" 'hermes -p default plugins enable core' "$T/pc-dis.out"
+if grep -q 'a Hermes update switched it off' "$T/pc-dis.out"; then
+    fail "an update is not blamed when there is no record of one"
+else
+    ok "an update is not blamed when there is no record of one"
+fi
+printf 'plugins:\n  enabled: [core, everywhere]\n  disabled: core\n' > "$P/config.yaml"
+plugcheck > "$T/pc-disstr.out" 2>&1 && fail "a plugins.disabled that is not a list fails" || ok "a plugins.disabled that is not a list fails"
+expect "and is named"                        'default: plugins.disabled is not a list of names' "$T/pc-disstr.out"
+printf 'plugins:\n  enabled: [everywhere]\n  disabled: [everywhere]\n' > "$P/profiles/bot/config.yaml"
+plugcheck > "$T/pc-botdis.out" 2>&1 || true
+expect "a profile's remedy names the profile" 'hermes -p bot plugins enable everywhere' "$T/pc-botdis.out"
+printf 'plugins:\n  enabled: [everywhere, known]\n' > "$P/profiles/bot/config.yaml"
 
 # A profile that lost the plugin's files: the remedy names the profile.
 printf 'plugins:\n  enabled: [core, everywhere, extra]\n  "enabled[3]": everywhere\n' > "$P/config.yaml"
@@ -334,7 +350,7 @@ expect "the moved revision is noted"         'note.*core is at bbbbbbbb; this re
 expect "the local edit is reported"          'WARN.*everywhere differs from the copy in this repo' "$T/pc-note.out"
 
 # What Hermes itself reports outranks the files.
-echo '[{"name": "core", "status": "disabled"}, {"name": "everywhere", "status": "enabled"}]' > "$T/list.json"
+echo '[{"name": "core", "status": "disabled", "removed": null}, {"name": "everywhere", "status": "enabled", "removed": null}]' > "$T/list.json"
 plugcheck --list-json "$T/list.json" > "$T/pc-list.out" 2>&1 && fail "a plugin Hermes reports disabled fails" || ok "a plugin Hermes reports disabled fails"
 expect "what Hermes reported is quoted"      'Hermes itself reports core as disabled' "$T/pc-list.out"
 
@@ -366,6 +382,164 @@ plugcheck > "$T/pc-value2.out" 2>&1 && fail "a value key and a quoted equals sig
 plugcheck --local-targets > "$T/pc-targets.out"
 [ "$(wc -l < "$T/pc-targets.out")" -eq 2 ] && ok "local plugins are targeted at every agent that needs them" \
     || { fail "local plugins are targeted at every agent that needs them"; sed 's/^/        /' "$T/pc-targets.out"; }
+
+# Which directories are agents: the default one and the profiles
+# models.yaml declares. Anything else under profiles/ is reported once,
+# and is neither checked nor copied into.
+printf 'plugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+mkdir -p "$P/profiles/stray" "$P/profiles/ghost"
+printf 'plugins:\n  enabled: []\n' > "$P/profiles/stray/config.yaml"
+printf 'profile_overrides:\n  _default: &route {model: m}\n  default: {}\n  bot: *route\n  ghost: {}\n  absent: {}\n' > "$M/models.yaml"
+plugcheck > "$T/pc-agents.out" 2>&1 && ok "an undeclared profile does not fail the check" \
+    || { fail "an undeclared profile does not fail the check"; sed 's/^/        /' "$T/pc-agents.out"; }
+expect "an undeclared profile is reported"   'WARN.*stray: not declared in models.yaml' "$T/pc-agents.out"
+expect "a declared profile with no config is reported" 'WARN.*ghost: .*has no config.yaml' "$T/pc-agents.out"
+expect "a declared profile that is not provisioned is noted" 'note.*absent: declared in models.yaml but not provisioned' "$T/pc-agents.out"
+mkdir -p "$P/profiles/default"
+printf 'plugins:\n  enabled: []\n' > "$P/profiles/default/config.yaml"
+plugcheck > "$T/pc-default.out" 2>&1 || true
+expect "a profiles/default directory is not mistaken for the default agent" \
+    'WARN.*profiles/default: Hermes never reads this directory' "$T/pc-default.out"
+mv "$P/profiles/default" "$T/default.gone"
+printf 'profile_overrides:\n  bot: {}\n  Bot: {}\n' > "$M/models.yaml"
+plugcheck > "$T/pc-badid.out" 2>&1 && fail "a profile name that is not a profile id is refused" \
+    || expect "a profile name that is not a profile id is refused" "'Bot' is not a profile id" "$T/pc-badid.out"
+printf 'model:\n  default: x\n' > "$T/badid.yaml"
+printf 'profile_overrides:\n  ../escape: {model: m}\n' > "$T/badid-models.yaml"
+if "$HERMES/apply-model-config.py" --config "$T/badid.yaml" --profiles "$T/profiles" \
+        --models "$T/badid-models.yaml" > "$T/badid.out" 2>&1 || grep -q Traceback "$T/badid.out"; then
+    fail "the apply refuses the same names before it writes"; sed 's/^/        /' "$T/badid.out" | tail -3
+else
+    expect "the apply refuses the same names before it writes" "is not a profile id.*nothing written" "$T/badid.out"
+fi
+printf 'profile_overrides:\n  _default: &route {model: m}\n  default: {}\n  bot: *route\n  ghost: {}\n  absent: {}\n' > "$M/models.yaml"
+[ "$(plugcheck --agents | tr '\n' ' ')" = "default bot " ] \
+    && ok "the agents are the default one and each declared, provisioned profile" \
+    || fail "the agents are the default one and each declared, provisioned profile"
+if plugcheck --local-targets | grep -q 'stray\|ghost'; then
+    fail "an undeclared profile is not copied into"
+else
+    ok "an undeclared profile is not copied into"
+fi
+mv "$P/profiles/stray" "$P/profiles/ghost" "$T/"
+printf 'profile_overrides:\n  bot: {}\n' > "$M/models.yaml"
+
+# A plugin enabled on an agent that plugins.yaml gives to other agents
+# only: nothing would bring it back there.
+printf 'plugins:\n  enabled: [everywhere, core]\n' > "$P/profiles/bot/config.yaml"
+plugcheck > "$T/pc-scope.out" 2>&1 || true
+expect "a plugin declared for other agents only is reported" \
+    'WARN.*bot: core is enabled here but plugins.yaml gives it to other agents only' "$T/pc-scope.out"
+printf 'plugins:\n  enabled: [everywhere, known]\n' > "$P/profiles/bot/config.yaml"
+
+# A manifest that would quietly give a plugin to nobody is refused.
+mkdir -p "$T/bad/plugins/everywhere"
+cp "$M/plugins/everywhere/plugin.yaml" "$T/bad/plugins/everywhere/"
+badcheck() { "$HERMES/check-plugins.py" --home "$P" --manifest "$T/bad/plugins.yaml" \
+    --models "$M/models.yaml"; }
+refused() {  # refused <description> <pattern> <one more line for the entry>
+    printf 'plugins:\n  everywhere:\n    source: local\n    state: enabled\n    %s\n' "$3" \
+        > "$T/bad/plugins.yaml"
+    if badcheck > "$T/bad.out" 2>&1 || grep -q Traceback "$T/bad.out"; then
+        fail "$1"; sed 's/^/        /' "$T/bad.out"
+    else
+        expect "$1" "$2" "$T/bad.out"
+    fi
+}
+refused "profiles: [all] is refused"            "everywhere: profiles must be absent, 'all' or a list" 'profiles: [all]'
+refused "an empty profiles list is refused"     "everywhere: profiles must be absent, 'all' or a list" 'profiles: []'
+refused "a capitalised profile name is refused" "everywhere: profiles must be absent, 'all' or a list" 'profiles: [Bot]'
+refused "an unknown key is refused"             'everywhere: unknown key profile' 'profile: all'
+refused "a revision that is not a string is refused" 'everywhere: reviewed must be a string' 'reviewed: 1234567'
+printf 'plugins:\n  everywhere:\n    source: local\n    state: enabled\n    profiles: [default, nobody]\n' \
+    > "$T/bad/plugins.yaml"
+badcheck > "$T/bad.out" 2>&1 || true
+expect "a profile models.yaml does not declare is reported" \
+    'WARN.*gives everywhere to profile nobody, which models.yaml does not declare' "$T/bad.out"
+
+# Shapes Hermes rejects are one clear failure, not a traceback, and do
+# not hide the agents after it.
+printf 'plugins:\n  enabled: [core, {name: everywhere}]\n' > "$P/config.yaml"
+plugcheck > "$T/pc-shape.out" 2>&1 && fail "a mapping inside plugins.enabled fails" || ok "a mapping inside plugins.enabled fails"
+expect "the bad list is named"               'default: plugins.enabled is not a list of names' "$T/pc-shape.out"
+printf '\377\376' > "$P/config.yaml"
+plugcheck > "$T/pc-bytes.out" 2>&1 && fail "a config that is not text fails" || ok "a config that is not text fails"
+expect "it is reported as a failure"         '\[FAIL\] default: .*cannot be read or has a duplicate key' "$T/pc-bytes.out"
+expect "the agent after it is still checked" '\[ ok \] bot:' "$T/pc-bytes.out"
+if grep -q Traceback "$T/pc-shape.out" "$T/pc-bytes.out"; then
+    fail "neither prints a traceback"
+else
+    ok "neither prints a traceback"
+fi
+
+# plugins.disabled_by_update is Hermes' record of an eviction, not a
+# switch: only plugins.disabled turns a plugin off.
+printf 'plugins:\n  enabled: [core, everywhere]\n  disabled_by_update: {core: {enabled: true}}\n' > "$P/config.yaml"
+plugcheck > "$T/pc-rec.out" 2>&1 && ok "a leftover update record alone does not fail" \
+    || { fail "a leftover update record alone does not fail"; sed 's/^/        /' "$T/pc-rec.out"; }
+printf 'plugins:\n  enabled: [core, everywhere]\n  disabled: [core]\n  disabled_by_update: {core: {enabled: true}}\n' > "$P/config.yaml"
+plugcheck > "$T/pc-evict.out" 2>&1 && fail "a plugin an update switched off fails" || ok "a plugin an update switched off fails"
+expect "the update is given as the reason"   'core is in plugins.disabled.*a Hermes update switched it off' "$T/pc-evict.out"
+
+# More of what Hermes itself reports.
+printf 'plugins:\n  enabled: [core, everywhere]\n' > "$P/config.yaml"
+echo '[{"name": "core", "status": "enabled", "removed": {"reason": "recalled"}}, {"name": "everywhere", "status": "enabled", "removed": null}]' > "$T/list.json"
+plugcheck --list-json "default=$T/list.json" > "$T/pc-recall.out" 2>&1 && fail "a plugin recalled from the catalog fails" || ok "a plugin recalled from the catalog fails"
+expect "the recall is named"                 'Hermes reports core as recalled from the catalog' "$T/pc-recall.out"
+if grep -q 'everywhere as recalled' "$T/pc-recall.out"; then
+    fail "a row whose removed is null is not a recall"
+else
+    ok "a row whose removed is null is not a recall"
+fi
+echo '{"error": "not a listing"}' > "$T/list.json"
+plugcheck --list-json "$T/list.json" > "$T/pc-nolist.out" 2>&1 && ok "a listing that is not a list does not fail" \
+    || { fail "a listing that is not a list does not fail"; sed 's/^/        /' "$T/pc-nolist.out"; }
+expect "and is reported as unreadable"       'WARN.*default: Hermes. own plugin listing could not be read' "$T/pc-nolist.out"
+echo '[]' > "$T/list.json"
+plugcheck --list-json "nobody=$T/list.json" > "$T/pc-who.out" 2>&1 || true
+expect "a listing for no agent is reported"  'WARN.*nobody: a plugin listing was given' "$T/pc-who.out"
+# Each agent is held to its own listing, which is how deploy.sh calls it.
+echo '[{"name": "core", "status": "enabled", "removed": null}, {"name": "everywhere", "status": "enabled", "removed": null}]' > "$T/list.json"
+echo '[{"name": "everywhere", "status": "disabled", "removed": null}]' > "$T/list-bot.json"
+plugcheck --list-json "default=$T/list.json" --list-json "bot=$T/list-bot.json" > "$T/pc-botlist.out" 2>&1 \
+    && fail "a profile is checked against its own listing" || ok "a profile is checked against its own listing"
+expect "the profile's listing is the one quoted" 'bot: Hermes itself reports everywhere as disabled' "$T/pc-botlist.out"
+expect "and the default agent passes on its own" '\[ ok \] default:' "$T/pc-botlist.out"
+# A path with "=" in it and no profile id before it is a file, not a profile.
+mkdir -p "$T/A=b"
+cp "$T/list.json" "$T/A=b/list.json"
+plugcheck --list-json "$T/A=b/list.json" > "$T/pc-eqpath.out" 2>&1 \
+    && ok "a listing path holding an equals sign is read as the default agent's" \
+    || { fail "a listing path holding an equals sign is read as the default agent's"; sed 's/^/        /' "$T/pc-eqpath.out"; }
+if grep -q 'could not be read\|listing was given' "$T/pc-eqpath.out"; then
+    fail "and is not mistaken for a profile"
+else
+    ok "and is not mistaken for a profile"
+fi
+
+# What counts as installed, and the remedy when a directory is in the way.
+mv "$P/plugins/core/plugin.yaml" "$P/plugins/core/plugin.json"
+plugcheck > "$T/pc-json.out" 2>&1 && ok "a plugin with only a plugin.json is installed" \
+    || { fail "a plugin with only a plugin.json is installed"; sed 's/^/        /' "$T/pc-json.out"; }
+mv "$P/plugins/core/plugin.json" "$P/plugins/core/plugin.yml"
+plugcheck > "$T/pc-yml.out" 2>&1 && ok "a plugin with only a plugin.yml is installed" \
+    || { fail "a plugin with only a plugin.yml is installed"; sed 's/^/        /' "$T/pc-yml.out"; }
+mv "$P/plugins/core/plugin.yml" "$T/core.manifest"
+plugcheck > "$T/pc-force.out" 2>&1 && fail "a plugin directory with no manifest fails" || ok "a plugin directory with no manifest fails"
+expect "the remedy forces the install over it" 'plugins install hermes-core --force --enable' "$T/pc-force.out"
+mv "$P/plugins/core" "$T/core.dir"
+plugcheck > "$T/pc-nodir.out" 2>&1 || true
+if grep -q 'plugins install hermes-core --enable' "$T/pc-nodir.out"; then
+    ok "with no directory in the way the install is not forced"
+else
+    fail "with no directory in the way the install is not forced"; sed 's/^/        /' "$T/pc-nodir.out"
+fi
+ln -s "$T/nowhere" "$P/plugins/core"
+plugcheck > "$T/pc-link.out" 2>&1 || true
+expect "a link in the way has to be deleted first" 'core is not installed: .* is a link -- delete the link' "$T/pc-link.out"
+unlink "$P/plugins/core"
+mv "$T/core.dir" "$P/plugins/core"
+mv "$T/core.manifest" "$P/plugins/core/plugin.yaml"
 
 # The apply reads the same manifest. (What a profile gets is checked with
 # the fleet, below.)

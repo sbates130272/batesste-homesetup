@@ -196,7 +196,7 @@ fallback_providers:
 #     strix. A second GPU-resident model is exactly the GTT this box
 #     does not have, so that stays the default and always was.
 #   - The routes below (advanced-delegation plugin, enabled in
-#     gateway.yaml) add per-child choices. `fast` runs a task on the
+#     plugins.yaml) add per-child choices. `fast` runs a task on the
 #     4B FLM, which serves from strix's NPU (flm/npu/flm-real, checked
 #     2026-12-21) -- a compute unit beside the GPU, so delegated work
 #     there does not slow the main model at all. `code` runs it on the

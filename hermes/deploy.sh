@@ -102,15 +102,12 @@ install_file() {  # install_file <mode> <src> <dst>
     run install -m "$mode" "$src" "$dst"
 }
 
-# The default agent, then every provisioned profile.
+# The agents the plugin check covers: the default one, then every profile
+# models.yaml declares that is provisioned here. check-plugins.py owns
+# that definition, so the listings collected below are for the same agents
+# it checks.
 agent_names() {
-    local dir
-    echo default
-    for dir in "${HERMES_HOME}"/profiles/*/; do
-        if [[ -f "${dir}config.yaml" ]]; then
-            basename "${dir}"
-        fi
-    done
+    "${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" --agents
 }
 
 # Every agent's plugins against plugins.yaml. Read-only. check-plugins.py
@@ -118,21 +115,25 @@ agent_names() {
 # that a plugin the config enables but Hermes does not list fails too.
 # Returns non-zero if a needed plugin is missing or off.
 check_plugins() {
-    local listings name file rc=0 args=()
-    listings="$(mktemp -d)"
+    local name names file rc=0 args=()
+    names="$(agent_names)" || { echo "    could not list the agents" >&2; return 1; }
+    LISTINGS="$(mktemp -d)"
     while IFS= read -r name; do
-        file="${listings}/${name}.json"
-        if [[ "${name}" == default ]]; then
-            "${HERMES_BIN}" plugins list --json > "${file}" 2>/dev/null < /dev/null || true
-        else
-            "${HERMES_BIN}" -p "${name}" plugins list --json > "${file}" 2>/dev/null < /dev/null || true
-        fi
+        [[ -n "${name}" ]] || continue
+        file="${LISTINGS}/${name}.json"
+        # Always by name, the default agent too: a bare `hermes` follows
+        # whatever `hermes profile use` last set.
+        "${HERMES_BIN}" -p "${name}" plugins list --json > "${file}" 2>/dev/null < /dev/null || true
         args+=(--list-json "${name}=${file}")
-    done < <(agent_names)
+    done <<<"${names}"
     "${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" "${args[@]}" | sed 's/^/    /' || rc=1
-    rm -rf "${listings}"
+    rm -rf "${LISTINGS}"
+    LISTINGS=""
     return "${rc}"
 }
+# An interrupted deploy must not leave the listings behind.
+LISTINGS=""
+trap '[[ -z "${LISTINGS}" ]] || rm -rf "${LISTINGS}"' EXIT
 
 if [[ ! -d "${HERMES_HOME}" ]]; then
     echo "Error: ${HERMES_HOME} does not exist -- Hermes is not installed here." >&2
@@ -216,7 +217,8 @@ if [[ -n "$PROFILE_NAME" || "$PROFILE_ALL" == true ]]; then
 fi
 
 echo "==> Applying the config overlays..."
-APPLY_ARGS=()
+# The same home the plugin copy and the plugin check use below.
+APPLY_ARGS=(--config "${HERMES_HOME}/config.yaml" --profiles "${HERMES_HOME}/profiles")
 [[ -z "$PROFILE_NAME" ]] || APPLY_ARGS+=(--profile "$PROFILE_NAME")
 if $DRY_RUN; then
     "${SCRIPT_DIR}/apply-model-config.py" --dry-run ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"} | sed 's/^/    /'
@@ -289,8 +291,10 @@ else
 fi
 
 if $DRY_RUN; then
-    # As things stand now, before anything a real deploy would change:
-    # a plugin reported missing here is one the deploy is about to restore.
+    # As things stand now, before anything a real deploy would change: a
+    # name missing from plugins.enabled, or a missing plugin this repo
+    # carries, is one the deploy is about to restore. A missing catalog
+    # plugin is not: it has to be installed by hand with the command shown.
     echo "==> Plugins, as they are now..."
     check_plugins || true
     echo "==> Dry run complete. Nothing was written."
@@ -365,10 +369,11 @@ then
     STATUS=1
 fi
 
-# The plugins are the other thing a rewrite drops without a word:
-# plugins.enabled is all that makes one load. Every agent is checked
-# against plugins.yaml, from its files and from what Hermes itself
-# reports.
+# The plugins are the other thing a rewrite drops without a word: for a
+# plugin installed from the catalog or from this folder, plugins.enabled
+# in the agent's config.yaml is all that makes it load. Every agent is
+# checked against plugins.yaml, from its files and from what Hermes
+# itself reports.
 if ! check_plugins; then
     STATUS=1
 fi

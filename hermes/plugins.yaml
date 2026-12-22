@@ -1,7 +1,8 @@
 # The plugins this deployment depends on, and which agents need them.
 #
-# plugins.enabled in ~/.hermes/config.yaml is the only thing that makes a
-# plugin load, it lives in a file other things write, and when it loses a
+# For a plugin installed from the catalog or from this folder,
+# plugins.enabled in an agent's config.yaml is the only thing that makes
+# it load. It lives in a file other things write, and when it loses a
 # name nothing says so: on 2026-12-20 an agent's hand edit cut the whole
 # plugins section off and the title hook and the Memory Wiki were gone
 # for hours before anyone noticed. This file is the record of what should
@@ -17,7 +18,8 @@
 #                       never reported. Say why in a comment.
 #   profiles  which agents need it. Absent means the default agent only;
 #             `all` means the default agent and every provisioned fleet
-#             profile (coder, homelab, life); or a list of names.
+#             profile models.yaml declares (coder, homelab, life); or a
+#             list of names.
 #             Every agent has its own plugins/ directory and its own
 #             plugins.enabled, so a plugin on the default agent is not
 #             on the others.

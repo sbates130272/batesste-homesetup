@@ -29,8 +29,9 @@ it is a list, and deep_merge replaces lists.
 own default plugins to it, and the owner enables others on the box, so
 plugins.yaml names only the ones this deployment needs and they are
 appended if missing -- to the default agent's config and, for a plugin
-whose `profiles` says so, to each provisioned profile's. What plugins.yaml
-means is decided in one place, check-plugins.py, which this loads.
+whose `profiles` says so, to that of each provisioned profile models.yaml
+declares. What plugins.yaml means is decided in one place,
+check-plugins.py, which this loads.
 
 Profiles: `profile_overrides` in models.yaml routes each named profile and
 is stripped before the main config is written; `profiles/<name>/overlay.yaml`
@@ -365,8 +366,8 @@ def main():
                         help="plugins each agent has to have enabled; skipped if the "
                              "file is absent")
     parser.add_argument("--gateway", type=pathlib.Path, default=DEFAULT_GATEWAY,
-                        help="Webapp listener, bridge port and required plugins; "
-                             "skipped if the file is absent")
+                        help="Webapp listener and bridge port; skipped if the "
+                             "file is absent")
     parser.add_argument("--profile", action="append", default=None, metavar="NAME",
                         help="limit the profile loop to NAME; repeatable. Default: "
                              "every profile named in profile_overrides")
@@ -382,6 +383,16 @@ def main():
     # Stripped before the main config is written: it routes profiles, and
     # the main config has no such key.
     profile_overrides = desired.pop("profile_overrides", {}) or {}
+    # The names become directories. Held to Hermes' own rule for a profile
+    # id, the one the plugin check uses, before anything is written.
+    profile_id = load_check_plugins().PROFILE_ID_RE
+    if not isinstance(profile_overrides, dict):
+        sys.exit(f"{args.models}: profile_overrides must be a mapping of profile "
+                 f"names -- nothing written")
+    for name in profile_overrides:
+        if not isinstance(name, str) or not profile_id.match(name):
+            sys.exit(f"{args.models}: profile_overrides: {name!r} is not a profile id "
+                     f"(lowercase letters, digits, - and _) -- nothing written")
 
     only_profiles = set(args.profile or ())
     unknown = sorted(only_profiles - set(profile_overrides))
@@ -445,8 +456,14 @@ def main():
             # (SOUL.md, skills, identity); this script only re-asserts
             # config into profiles that exist. deploy.sh --profile[-all]
             # drives both, in order.
-            print(f"profiles/{name}: no config.yaml -- skipped "
-                  f"(provision with: hermes profile create {name})")
+            if path.parent.exists():
+                # `hermes profile create` refuses a directory that is there.
+                print(f"profiles/{name}: no config.yaml in an existing directory -- "
+                      f"skipped (restore one from {path.parent / 'backups' / 'config'}, "
+                      f"or move the directory aside and run ./deploy.sh --profile {name})")
+            else:
+                print(f"profiles/{name}: no config.yaml -- skipped "
+                      f"(provision with: ./deploy.sh --profile {name})")
             continue
         overlay = {k: copy.deepcopy(desired[k]) for k in PROFILE_SHARED_KEYS if k in desired}
         # The repo's overlay.yaml for this profile: everything routing

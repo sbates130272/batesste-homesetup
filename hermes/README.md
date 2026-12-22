@@ -82,8 +82,9 @@ rest did not, because nothing here names them; the last full copy is
 
 ## Plugins
 
-`plugins.enabled` in a config file is the only thing that makes a plugin
-load, and a name that goes missing from it goes missing silently.
+For a plugin installed from the catalog or from this folder,
+`plugins.enabled` in a config file is the only thing that makes it load,
+and a name that goes missing from it goes missing silently.
 [`plugins.yaml`](./plugins.yaml) is the record of what should be there:
 every plugin this deployment depends on, which agents need it, where it
 comes from, and why the ones left off are left off.
@@ -95,6 +96,12 @@ on the default agent is not on Coder, Homelab or Life unless
 `plugins.yaml` gives it `profiles: all`, which today is Memory Wiki, the
 title hook and the mobile connector.
 
+The agents are the default one and the profiles
+[`models.yaml`](./models.yaml) names under `profile_overrides`, once they
+are provisioned. Those are the ones the apply writes to, so they are the
+ones that get plugins and are checked. A profile directory `models.yaml`
+does not name is reported once and otherwise left alone.
+
 The apply adds missing names and never removes one. `deploy.sh` copies
 the plugins whose source is in this folder into every agent that needs
 them, and then runs [`check-plugins.py`](./check-plugins.py), dry runs
@@ -104,12 +111,16 @@ included:
 ./check-plugins.py          # read-only, any time
 ```
 
-It fails when a needed plugin is not installed, is not in
+For each agent it prints the plugins it found installed and enabled, by
+name. It fails when a needed plugin is not installed, is not in
 `plugins.enabled`, or is in `plugins.disabled` (which wins over enabled),
-and prints the command that fixes each. It warns about a plugin that is
-enabled on the box but not named in `plugins.yaml`, because nothing would
-bring that one back. A catalog plugin at a different revision than the
-one recorded is only noted: Hermes updates catalog plugins by itself.
+and says what puts each right. Run by `deploy.sh`, which hands it each
+agent's `hermes plugins list --json`, it also fails when Hermes itself
+does not report the plugin as enabled or has recalled it from the
+catalog; run by hand it works from the files alone. It warns about a plugin that is enabled on an agent but that
+`plugins.yaml` does not give to that agent, because nothing would bring
+that one back. A catalog plugin at a different revision than the one
+recorded is only noted: Hermes updates catalog plugins by itself.
 
 Two things it cannot see:
 
@@ -137,9 +148,11 @@ missing. What has to exist before it runs, in order:
    `requirements.txt`, under `~/.hermes/workspace/mcp/`.
 5. **The catalog plugins** [`plugins.yaml`](./plugins.yaml) declares.
    Enabling is not installing: each one is installed with
-   `hermes plugins install <catalog name> --enable --yes-deps`, and
-   `plugins.yaml` gives the catalog name and the revision last reviewed.
-   `./check-plugins.py` prints the exact command for any that is missing.
+   `hermes -p <agent> plugins install <catalog name> --enable --yes-deps`
+   (`-p default` for the main agent), once for every agent that needs
+   it, and `plugins.yaml` gives the catalog name and the revision last
+   reviewed. `./check-plugins.py` prints the exact command for any that
+   is missing.
 
 6. **The dashboard login**: `dashboard.basic_auth` in `config.yaml`.
    See [Resetting the dashboard password](#resetting-the-dashboard-password).
@@ -705,24 +718,28 @@ schema are not obvious and each has bitten here:
   `custom:lemonade` keys a hand-merge left in `providers:`, one of which
   had the 35B pointed at `snoc-gaming`.
 
-### Profiles — there is only `default`
+### Profiles — the five that were deleted
 
 Profiles under `~/.hermes/profiles/` are separate agents with their own
-`config.yaml`, inheriting **nothing** from the main config. This
-deployment has none: `assistant`, `finance`, `ops`, `orchestrator` and
-`research` were created in June 2026 and deleted on 2026-09-15, because
-none had ever been used — zero sessions and zero messages in every
-`state.db`, empty `cron/` directories, and `memories/` holding
-byte-identical copies of the same two seed files. The ~8 MB each
-occupied was the bundled skills cache, not user data.
+`config.yaml`, inheriting **nothing** from the main config. Today's
+profiles are the fleet, `coder`, `homelab` and `life`: see
+[Bot Fleet Architecture](#bot-fleet-architecture). This section is the
+history that shaped how they are declared.
+
+`assistant`, `finance`, `ops`, `orchestrator` and `research` were created
+in June 2026 and deleted on 2026-09-15, because none had ever been used —
+zero sessions and zero messages in every `state.db`, empty `cron/`
+directories, and `memories/` holding byte-identical copies of the same
+two seed files. The ~8 MB each occupied was the bundled skills cache, not
+user data.
 
 What they did cost was real: five *"shares its telegram credential with
 default"* warnings on every `hermes profile list`, and a fourth model.
 Left alone each one pinned `DeepSeek-Qwen3-8B-GGUF`, a model nothing
 else used. `profile_overrides` in `models.yaml` is what held them to the
-routed models, and it is kept (empty) rather than deleted — it is the
-thing that stops a *new* profile from silently becoming a second resident
-model.
+routed models, and it is why a profile has to be declared there before
+it is provisioned — it is the thing that stops a *new* profile from
+silently becoming a second resident model.
 
 Two config keys name a profile, and both fail soft in ways worth
 knowing, which is why `models.yaml` sets each to `default` explicitly
@@ -739,11 +756,15 @@ anywhere. One task (`t_1f0802de`, a June smoke test) was assigned to
 `ops`; it was reassigned to `default` before the deletion, and completed
 on its next run.
 
-To add a profile back: `hermes profile create <name>`, then add it to
-`profile_overrides` in `models.yaml` naming the main model, and re-run `./deploy.sh`. Note that `hermes profile delete` is
-an unrecoverable `rm -rf` — it makes no backup — though it does clean up
-the `~/.local/bin/<name>` alias and any per-profile systemd unit. The
-`default` profile is special-cased and cannot be deleted.
+To add a profile: declare it in `profile_overrides` in `models.yaml`
+with its model, then run `./deploy.sh --profile <name>`, which provisions
+it and applies the routing. In that order: a profile made with
+`hermes profile create` and never declared gets no routing and no
+plugins from this folder, only a warning from the plugin check. Note that
+`hermes profile delete` is an unrecoverable `rm -rf` — it makes no
+backup — though it does clean up the `~/.local/bin/<name>` alias and any
+per-profile systemd unit. The `default` profile is special-cased and
+cannot be deleted.
 
 ## Credentials
 
@@ -1228,7 +1249,7 @@ hermes -p coder chat -q 'Reply: OK'   # quick model check
 
 ### Delegation routes
 
-The `advanced-delegation` plugin (enabled in [`gateway.yaml`](./gateway.yaml))
+The `advanced-delegation` plugin (enabled in [`plugins.yaml`](./plugins.yaml))
 gives `delegate_task` per-child routing, declared in `models.yaml` under
 `delegation.backend` / `delegation.backends` so every apply re-asserts it:
 
