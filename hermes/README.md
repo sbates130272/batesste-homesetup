@@ -25,6 +25,7 @@ of decisions that would otherwise be lost on the next update:
 | [`env.manifest`](./env.manifest), [`check-env.sh`](./check-env.sh) | Which variables `~/.hermes/.env` must hold, checked by name |
 | [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
+| [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The session-title-clamp hook plugin; the repo copy is the source of truth, `deploy.sh` installs it into `~/.hermes/plugins/` |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
 ```bash

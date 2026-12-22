@@ -98,6 +98,41 @@ fi
 cmp -s "$T/broken.yaml" "$T/broken.orig" \
     && ok "an unparseable live config is left alone" || fail "an unparseable live config is left alone"
 
+echo "== session-title-clamp"
+# The plugin's one pure function, with the LLM call stubbed out. HOME is
+# the scratch directory so nothing under ~/.hermes is read or written.
+HOME="$T" python3 - "$HERMES/plugins/session-title-clamp/main.py" <<'PY' > "$T/clamp.out" 2>&1 || true
+import importlib.util, sys, types
+sys.modules.setdefault("requests", types.ModuleType("requests"))
+spec = importlib.util.spec_from_file_location("clamp", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+long_words = "infrastructure reconciliation troubleshooting"
+cases = {
+    "three long words": long_words,
+    "short words": "zot retention policy",
+    "one very long word": "x" * 60,
+    "llm gave nothing": None,
+}
+results = {}
+for name, answer in cases.items():
+    m.get_llm_title = lambda title, answer=answer: answer
+    results[name] = m.clamp_title("Can you take a look at the " + long_words + " problem")
+checks = {
+    "every clamped title fits 28 characters": all(len(r) <= 28 for r in results.values()),
+    "every clamped title carries the suffix": all(m.CLAMPED_RE.match(r) for r in results.values()),
+    "three short words are all kept": results["short words"].startswith("zot-retention-policy-"),
+    "long words are dropped from the end": results["three long words"].startswith("infrastructure-"),
+    "a clamped title is recognised": m.is_clamped(results["short words"]),
+    "an ordinary title is not": not m.is_clamped("Daily Homelab Health Check"),
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/clamp.out"
+grep -q '^FAIL\|Traceback' "$T/clamp.out" && FAILED=1
+[ -s "$T/clamp.out" ] || fail "title clamp assertions ran"
+
 echo "== profile fleet"
 # The fleet in models.yaml is coder/homelab/life (`default` is the
 # reserved main agent, routed by the model block). A plain apply skips

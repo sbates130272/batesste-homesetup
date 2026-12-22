@@ -10,8 +10,8 @@
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
 # the model routing, the MCP servers, the gateway's listeners and plugins,
-# the credential sync, the health scripts, and the dashboard's tailscale
-# serve entry.
+# the credential sync, the health scripts, the session-title-clamp plugin,
+# and the dashboard's tailscale serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -35,7 +35,8 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
 computer-use, approval, voice and gateway overlays, the credential sync,
-the health scripts, and the dashboard's tailscale serve entry.
+the health scripts, the session-title-clamp plugin, and the dashboard's
+tailscale serve entry.
 
 Options:
   --dry-run     Show what would change without writing anything.
@@ -199,6 +200,21 @@ run mkdir -p "${WORKSPACE_SCRIPTS}"
 for f in "${SCRIPT_DIR}"/scripts/*.sh; do
     [[ -f "$f" ]] || continue
     install_file 0755 "$f" "${WORKSPACE_SCRIPTS}/$(basename "$f")"
+done
+
+# The session-title-clamp plugin: a user plugin (plugin.yaml, entry
+# main.py:register) that clamps session titles for the mobile sidebar.
+# It lives in ~/.hermes/plugins, which is where Hermes loads it from.
+# ~/.hermes/skills/session-title-clamp is an abandoned first draft that
+# nothing loads; this repo briefly carried that copy by mistake.
+# gateway.yaml keeps the plugin in plugins.enabled; this keeps its files.
+echo "==> Installing the session-title-clamp plugin..."
+SRC_PLUGIN="${SCRIPT_DIR}/plugins/session-title-clamp"
+DST_PLUGIN="${HERMES_HOME}/plugins/session-title-clamp"
+run mkdir -p "${DST_PLUGIN}"
+for f in "${SRC_PLUGIN}"/*; do
+    [[ -f "$f" ]] || continue
+    install_file 0644 "$f" "${DST_PLUGIN}/$(basename "$f")"
 done
 
 # The rooms and devices the agent is told about, generated from
