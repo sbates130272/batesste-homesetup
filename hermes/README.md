@@ -23,6 +23,7 @@ of decisions that would otherwise be lost on the next update:
 | [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
 | [`gateway.yaml`](./gateway.yaml) | The Webapp listener and the WhatsApp bridge port |
 | [`plugins.yaml`](./plugins.yaml), [`check-plugins.py`](./check-plugins.py) | Which plugins each agent has to have enabled, and the check that every agent still does |
+| [`agents.yaml`](./agents.yaml), [`apply-agents.py`](./apply-agents.py), [`agent-icons/`](./agent-icons/) | What each agent is for and is called, and the picture a new one starts with |
 | [`env.manifest`](./env.manifest), [`check-env.sh`](./check-env.sh) | Which variables `~/.hermes/.env` must hold, checked by name |
 | [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
@@ -133,6 +134,78 @@ Two things it cannot see:
   turned on once per browser, in the web app's settings under Plugins.
   No deploy can do that.
 - **Plugin settings.** `plugins.entries` is not carried here.
+
+## Agents
+
+Each agent has a description, a name and a look. Hermes keeps them in
+the agent's own home, in `profile.yaml` and `assets/avatar.png`, and
+`hermes profile create` writes neither, so a rebuilt machine came back
+with agents that had none of the three.
+[`agents.yaml`](./agents.yaml) declares them and
+[`apply-agents.py`](./apply-agents.py) writes them, on every deploy and
+by hand:
+
+```bash
+./apply-agents.py --dry-run   # one line per change, nothing written
+./apply-agents.py --check     # read-only, any time
+```
+
+It merges, as the config apply does: only the keys `agents.yaml` stands
+for are touched, a `profile.yaml` that does not parse stops the run
+before anything is written, and the previous version of each file it
+replaces goes to `backups/config/` in that agent's home. Hermes reads
+`profile.yaml` again when the file's time, size or inode changes, so
+none of this needs a restart, and a deploy made only for `agents.yaml`
+can use `--no-restart`.
+
+**The descriptions and display names are this folder's.** A description
+is prompt text, not a label. The kanban decomposer reads all of it to
+choose who gets a task, and every Bot Chat lists each teammate on one
+line that is cut at 160 characters. Coder's old description was 295
+characters, so that line carried the first half of it. The apply counts
+the line the way Hermes builds it and refuses a description that would
+be cut. A description or a display name changed in an app is replaced
+by the next deploy, and the last check of a deploy fails if one differs.
+
+**The look is only seeded.** It is a tint and a picture, drawn for
+these four agents. A picture, because it is the one look that Hermex,
+both shells of the Webapp and the desktop app all show (round in one,
+a rounded square in another): a shape shows in Hermex and the Classic
+shell only, and the artwork that ships with the Webapp not in Hermex.
+A deploy writes the look for an agent that has none of its own and
+leaves alone one that was changed in an app, in a line that says so.
+One command puts this folder's look back over whatever is there:
+
+```bash
+./apply-agents.py --icons force
+```
+
+The pictures are the SVG files in [`agent-icons/`](./agent-icons/),
+each rendered to a 256x256 PNG that is committed, so a deploy needs no
+browser. After editing one, render them again and look at the result:
+
+```bash
+./agent-icons/render.sh       # needs google-chrome
+./apply-agents.py --icons force
+```
+
+The second command is needed because a deploy cannot tell the old
+picture on the box from one chosen in an app, and leaves it alone.
+
+A Webapp tab fetches a picture it does not have within a few seconds
+and keeps one it already has until it is reloaded. Hermex fetches again
+when the look's revision number moves, which is why every write of the
+look raises it.
+
+Two things in the apps put an old description back, and the check is
+what notices:
+
+- **The Kanban panel's "Auto" button** replaces a description with a
+  generated one, whatever was there.
+- **An Edit-agent dialog left open** in the Webapp or the desktop app
+  holds the text it opened with and sends it back when it is saved.
+  Hermex's editor does the same if the description was edited there.
+  Close them before a deploy that changes a description.
 
 ## Installing from nothing
 
@@ -1183,8 +1256,17 @@ and skills.
 |-----|-------|----------|------|
 | **default** | `Qwen4-35B-A3B-UD-Q4_K_XL-Loom` | `snoc-strix` | Main oversight, complex debugging, architecture decisions, escalation point |
 | **coder** | `MiniCPM5-15B-A2.5B-GGUF-Q4_K_M` | `snoc-gaming` | Fast iteration, boilerplate generation, CI fixes (RX 9070 XT); falls back to `snoc-strix` when the gaming PC is off |
-| **homelab** | `qwen3.5-4b-FLM` | `snoc-strix` | Health monitoring, Docker management, Grafana/Prometheus dashboards |
-| **life** | `qwen3.5-4b-FLM` | `snoc-strix` | Finance (`Firefly III`), Apple Calendar, family scheduling, weather queries |
+| **homelab** | `qwen3.5-4b-FLM` | `snoc-strix` | Quick home lab lookups over a shell: service status, disk space, recent logs |
+| **life** | `qwen3.5-4b-FLM` | `snoc-strix` | General chat and web lookups for everyday personal questions |
+
+That is what the agents are today, not what was planned for them on
+2026-12-20. Homelab and Life have no MCP servers and no scheduled jobs,
+and the stock skills for Docker, Grafana, Firefly III, the calendar and
+Home Assistant are not installed on them. The default agent holds the MCP
+servers, those skills, WhatsApp and every scheduled job, so monitoring,
+finances, the calendar and the morning briefing are its work. The
+descriptions the models route by say the same, and are in
+[`agents.yaml`](./agents.yaml).
 
 ### Where the settings live
 
@@ -1201,6 +1283,10 @@ Routing is declared once, in this repository:
 never edited in place; the next apply rewrites it. `SOUL.md`, `skills/`,
 `sessions/` and the wrapper script are provisioned by `hermes profile create`
 and are not this repository's to own.
+
+What each agent is for and is called is in [`agents.yaml`](./agents.yaml),
+and goes into each agent's `profile.yaml`, not its `config.yaml`. See
+[Agents](#agents).
 
 ### Deployment
 

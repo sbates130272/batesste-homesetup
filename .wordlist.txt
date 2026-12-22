@@ -462,3 +462,6 @@ NPU
 iGPU
 params
 strix's
+decomposer
+SVG
+PNG

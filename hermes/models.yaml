@@ -256,11 +256,11 @@ delegation:
       # /delegation a child then runs AS the named profile.
       profiles:
         - name: coder
-          description: Writes and refactors code; runs tests and CI fixes.
+          description: "Small, well-scoped code tasks: boilerplate, small refactors, test fixes. Not design, hard debugging or images."
         - name: homelab
-          description: Homelab operations -- health checks, Docker, dashboards.
+          description: "Quick home lab lookups over shell: service status, disk space, recent logs. Not the daily health check, Docker or Grafana work."
         - name: life
-          description: Personal life -- finance, calendar, family scheduling.
+          description: "General chat and web lookups for everyday personal questions. Not finances, the calendar, Home Assistant or the morning briefing."
 
 # Both keys name a profile, and a name that no longer exists fails soft
 # in two different ways: orchestrator_profile silently falls back to the

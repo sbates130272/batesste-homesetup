@@ -1,6 +1,9 @@
 # Profile-specific overlay for the homelab bot.
-# Runs infrastructure monitoring and routine maintenance tasks.
+# Quick home lab lookups over a shell: service status, disk space,
+# recent logs. It has no MCP servers and no scheduled jobs, and the
+# Docker and Grafana skills are not installed on it. Those, the
+# monitoring and the daily health check are the default agent's
+# (../agents.yaml says so to the models that route work).
 #
-# Escalates to the main agent (default) for complex infrastructure
-# issues. Routing lives in ../models.yaml profile_overrides; this file
+# Routing lives in ../models.yaml profile_overrides; this file
 # is for everything else the profile needs, and nothing else needs.

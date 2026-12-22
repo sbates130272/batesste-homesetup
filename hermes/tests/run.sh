@@ -659,6 +659,520 @@ grep -q '^FAIL\|Traceback' "$T/fassert2.out" && FAILED=1
 fleet_apply --profile life > "$T/f3.out"
 expect "second apply of one profile is a no-op" 'profiles/life/config\.yaml already matches' "$T/f3.out"
 
+echo "== apply-agents.py"
+# A scratch Hermes home: a default agent whose look was set in an app and
+# whose profile.yaml carries another plugin's data, a profile `bot` with
+# no profile.yaml yet, and a profile `absent` that models.yaml declares
+# and nobody provisioned. The manifest and its pictures are fixtures; the
+# repo's own agents.yaml is checked at the end.
+A="$T/agents-home"
+AM="$T/agents-manifest"
+mkdir -p "$A/profiles/bot" "$AM/icons"
+: > "$A/profiles/bot/config.yaml"
+printf 'profile_overrides:\n  bot: {}\n  absent: {}\n' > "$AM/models.yaml"
+png() {  # png <width> <height> <file> [bytes of padding after the image]
+    python3 - "$@" <<'PY'
+import struct, sys, zlib
+width, height, pad = int(sys.argv[1]), int(sys.argv[2]), int((sys.argv[4:] or [0])[0])
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+rows = (b"\x00" + bytes([width % 256, 128, 64]) * width) * height
+with open(sys.argv[3], "wb") as f:
+    f.write(b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"") + bytes(pad))
+PY
+}
+png 256 256 "$AM/icons/a.png"
+png 64 64 "$AM/icons/b.png"
+png 160 160 "$AM/icons/face.png"
+png 8 8 "$AM/icons/big.png" 2000000
+cat > "$AM/agents.yaml" <<'EOF'
+agents:
+  default:
+    description: The main agent. Small jobs go to bot.
+    color: '#f59e0b'
+    icon: icons/a.png
+  bot:
+    display_name: Bot
+    description: 'Small jobs: lookups.'
+    color: '#3b82f6'
+    icon: icons/b.png
+  absent:
+    display_name: Absent
+    description: Declared and never provisioned.
+    color: '#22c55e'
+    icon: icons/b.png
+EOF
+cat > "$A/profile.yaml" <<'EOF'
+description: Typed in an app long ago.
+description_auto: true
+previous_names: [old-name]
+ui_meta:
+  hermes-bots:
+    imageKind: shape
+    title: Hermes
+    shape: triangle
+    custom: true
+    expression: attentive
+    pinned: true
+    color: '#f59e0b'
+  shared-room:
+    log: fixture-room-log-do-not-print
+_ui_meta_revisions:
+  hermes-bots: 4
+  shared-room: 7
+EOF
+chmod 640 "$A/profile.yaml"
+cp "$A/profile.yaml" "$T/ag-original.yaml"
+agents() { "$HERMES/apply-agents.py" --home "$A" --agents "$AM/agents.yaml" \
+    --models "$AM/models.yaml" "$@"; }
+# Every path under a home with its mode, and every file's contents.
+snapshot() { (cd "$1" && find . -printf '%m %p\n' | sort -k2 \
+    && find . -type f -exec sha256sum {} + | sort -k2); }
+unchanged() {  # unchanged <home> <snapshot taken earlier>
+    snapshot "$1" | cmp -s - "$2"
+}
+
+snapshot "$A" > "$T/ag-before.snap"
+agents --dry-run > "$T/ag-dry.out" 2>&1 || true
+expect "dry run names each change, old value and new" \
+    '^default\.description: "Typed in an app long ago\." -> "The main agent\. Small jobs go to bot\."$' "$T/ag-dry.out"
+expect "and what it would do to a look"      '^bot\.look\.picture: \(none\) -> icons/b\.png$' "$T/ag-dry.out"
+unchanged "$A" "$T/ag-before.snap" && ok "dry run wrote nothing" || fail "dry run wrote nothing"
+
+agents > "$T/ag-apply.out" 2>&1 || true
+python3 - "$A" "$AM" <<'PY' > "$T/ag-assert.out" 2>&1 || true
+import sys, yaml
+from pathlib import Path
+home, manifest = Path(sys.argv[1]), Path(sys.argv[2])
+def load(path):
+    return yaml.safe_load(path.read_text()) if path.is_file() else {}
+def at(node, *keys):
+    for key in keys:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node
+d, b = load(home / "profile.yaml"), load(home / "profiles/bot/profile.yaml")
+avatar = home / "profiles/bot/assets/avatar.png"
+checks = {
+    "the description is written, and marked as written by hand":
+        d.get("description") == "The main agent. Small jobs go to bot."
+        and d.get("description_auto") is False,
+    "the default agent is never given a display name": "display_name" not in d,
+    "a plain apply leaves a look that was set in an app alone":
+        at(d, "ui_meta", "hermes-bots") == {
+            "imageKind": "shape", "title": "Hermes", "shape": "triangle", "custom": True,
+            "expression": "attentive", "pinned": True, "color": "#f59e0b"}
+        and at(d, "_ui_meta_revisions", "hermes-bots") == 4
+        and not (home / "assets").exists(),
+    "keys this folder does not declare survive":
+        d.get("previous_names") == ["old-name"]
+        and at(d, "ui_meta", "shared-room") == {"log": "fixture-room-log-do-not-print"}
+        and at(d, "_ui_meta_revisions", "shared-room") == 7,
+    "a missing profile.yaml is created, with the display name":
+        b.get("description") == "Small jobs: lookups." and b.get("description_auto") is False
+        and b.get("display_name") == "Bot",
+    "an agent with no look of its own is given the declared one":
+        b.get("ui_meta") == {"hermes-bots": {"imageKind": "photo", "custom": True,
+                                             "color": "#3b82f6"}},
+    "and its revision starts at one": b.get("_ui_meta_revisions") == {"hermes-bots": 1},
+    "the picture is copied byte for byte":
+        avatar.is_file() and avatar.read_bytes() == (manifest / "icons/b.png").read_bytes(),
+    "the default agent's file is the home's own, never profiles/default":
+        bool(d) and not (home / "profiles/default").exists(),
+    "a profile that is not provisioned is not created":
+        not (home / "profiles/absent").exists(),
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/ag-assert.out"
+grep -q '^FAIL\|Traceback' "$T/ag-assert.out" && FAILED=1
+[ -s "$T/ag-assert.out" ] || fail "agent assertions ran"
+expect "the look left alone is reported"     '^default\.look: .*set in an app.* left alone' "$T/ag-apply.out"
+[ "$(grep -c '^default\.look' "$T/ag-apply.out")" -eq 1 ] \
+    && ok "in one line" || fail "in one line"
+expect "a profile that is not provisioned is skipped, and said so" \
+    '^absent: declared in models.yaml but not provisioned here .*(skipped)' "$T/ag-apply.out"
+[ "$(stat -c %a "$A/profile.yaml")" = 640 ] \
+    && ok "a rewritten file keeps its mode" || fail "a rewritten file keeps its mode"
+kept="$(find "$A/backups/config" -name 'profile.yaml.deploy.*' 2>/dev/null || true)"
+if [ "$(wc -l <<<"$kept")" -eq 1 ] && cmp -s "$kept" "$T/ag-original.yaml" \
+        && [ "$(stat -c %a "$kept")" = 600 ]; then
+    ok "one backup for the changed file, and it is the file as it was"
+else
+    fail "one backup for the changed file, and it is the file as it was"
+fi
+[ -z "$(find "$A/profiles/bot" -name '*.deploy.*')" ] \
+    && ok "a file that was created has nothing to back up" || fail "a file that was created has nothing to back up"
+[ -z "$(find "$A" -name '.*.tmp' -o -name '.*.pending')" ] \
+    && ok "no work file is left behind" || fail "no work file is left behind"
+if grep -q 'fixture-room-log-do-not-print\|shared-room' "$T/ag-dry.out" "$T/ag-apply.out"; then
+    fail "the output never quotes another plugin's ui_meta"
+else
+    ok "the output never quotes another plugin's ui_meta"
+fi
+
+snapshot "$A" > "$T/ag-applied.snap"
+agents > "$T/ag-again.out" 2>&1 || true
+expect "second apply says there is nothing to do" '^bot: already matches agents\.yaml -- nothing to do$' "$T/ag-again.out"
+unchanged "$A" "$T/ag-applied.snap" && ok "and changes nothing" || fail "and changes nothing"
+agents --check > "$T/ag-check.out" 2>&1 \
+    && ok "a home that matches passes the check" || { fail "a home that matches passes the check"; sed 's/^/        /' "$T/ag-check.out"; }
+expect "the check notes the look it would not touch" '^\[note\] default\.look: .*left alone' "$T/ag-check.out"
+
+# Forced, the declared look replaces the one set in an app. Only the three
+# keys of the look and the picture change, and the revision moves once.
+agents --icons force > "$T/ag-force.out" 2>&1 || true
+agents --icons force > "$T/ag-force2.out" 2>&1 || true
+python3 - "$A" "$AM" "$T/ag-original.yaml" <<'PY' > "$T/ag-force-assert.out" 2>&1 || true
+import sys, yaml
+from pathlib import Path
+home, manifest = Path(sys.argv[1]), Path(sys.argv[2])
+def load(path):
+    return yaml.safe_load(path.read_text()) if path.is_file() else {}
+def at(node, *keys):
+    for key in keys:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node
+d, b = load(home / "profile.yaml"), load(home / "profiles/bot/profile.yaml")
+avatar = home / "assets/avatar.png"
+backups = sorted((home / "backups/config").glob("profile.yaml.deploy.*"))
+checks = {
+    "--icons force replaces a look set in an app, and keeps the block's other keys":
+        at(d, "ui_meta", "hermes-bots") == {
+            "imageKind": "photo", "title": "Hermes", "shape": "triangle", "custom": True,
+            "expression": "attentive", "pinned": True, "color": "#f59e0b"},
+    "the picture goes to the default agent's own assets":
+        avatar.is_file() and avatar.read_bytes() == (manifest / "icons/a.png").read_bytes(),
+    "the revision goes up by one when the look is written, and only then":
+        at(d, "_ui_meta_revisions", "hermes-bots") == 5
+        and at(b, "_ui_meta_revisions", "hermes-bots") == 1,
+    "another plugin's data and revision are untouched by a forced look":
+        at(d, "ui_meta", "shared-room") == {"log": "fixture-room-log-do-not-print"}
+        and at(d, "_ui_meta_revisions", "shared-room") == 7,
+    "a second change keeps its own backup beside the first":
+        len(backups) == 2 and backups[0].read_bytes() == Path(sys.argv[3]).read_bytes(),
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/ag-force-assert.out"
+grep -q '^FAIL\|Traceback' "$T/ag-force-assert.out" && FAILED=1
+[ -s "$T/ag-force-assert.out" ] || fail "forced look assertions ran"
+expect "a forced look that already matches is a no-op" '^default: already matches agents\.yaml -- nothing to do$' "$T/ag-force2.out"
+
+# What happens on the box afterwards. A look changed in an app is noted
+# and left; a description changed there fails the check and is put back.
+edit_bot() {  # edit_bot <python statement changing the profile.yaml mapping d>
+    python3 - "$A/profiles/bot/profile.yaml" "$1" <<'PY' || fail "the profile's look is there to edit"
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+bots = d["ui_meta"]["hermes-bots"]
+exec(sys.argv[2])
+yaml.safe_dump(d, open(sys.argv[1], "w"), sort_keys=False)
+PY
+}
+edit_bot 'bots["color"] = "#000000"'
+agents --check > "$T/ag-look.out" 2>&1 \
+    && ok "a look changed in an app does not fail the check" || fail "a look changed in an app does not fail the check"
+expect "and is noted"                        '^\[note\] bot\.look: not the one in agents\.yaml' "$T/ag-look.out"
+edit_bot 'd["description"] = "Changed on the box."'
+snapshot "$A" > "$T/ag-drift.snap"
+agents --check > "$T/ag-drift.out" 2>&1 \
+    && fail "a description changed on the box fails the check" || ok "a description changed on the box fails the check"
+expect "and both values are named" \
+    '^\[FAIL\] bot\.description: "Changed on the box\." on the box, "Small jobs: lookups\." in agents\.yaml' "$T/ag-drift.out"
+unchanged "$A" "$T/ag-drift.snap" && ok "the check writes nothing" || fail "the check writes nothing"
+edit_bot 'd["description_auto"] = True; d["description"] = "Small jobs: lookups."'
+agents --check > "$T/ag-auto.out" 2>&1 \
+    && fail "a description marked as generated fails the check" || ok "a description marked as generated fails the check"
+edit_bot 'd["description"] = "Changed on the box."'
+agents > "$T/ag-back.out" 2>&1 || true
+python3 - "$A/profiles/bot/profile.yaml" <<'PY' > "$T/ag-back-assert.out" 2>&1 || true
+import sys, yaml
+b = yaml.safe_load(open(sys.argv[1]))
+checks = {
+    "the next apply puts the description back":
+        b.get("description") == "Small jobs: lookups." and b.get("description_auto") is False,
+    "without touching the look set in an app, or its revision":
+        b["ui_meta"]["hermes-bots"]["color"] == "#000000"
+        and b["_ui_meta_revisions"]["hermes-bots"] == 1,
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/ag-back-assert.out"
+grep -q '^FAIL\|Traceback' "$T/ag-back-assert.out" && FAILED=1
+[ -s "$T/ag-back-assert.out" ] || fail "put-back assertions ran"
+# The loader counts the roster line with the name it knows. A long title
+# given in an app is only on the box, and is worth a line.
+edit_bot 'bots["title"] = "T" * 140'
+agents --check > "$T/ag-title.out" 2>&1 || true
+expect "a title set in an app that pushes the roster line past the cut is noted" \
+    '^\[note\] bot: with the title set in an app the roster line is 163 characters' "$T/ag-title.out"
+
+# A second home, for what counts as a look of its own. --icons skip writes
+# none; a 160x160 PNG is the Webapp's placeholder and not a look; a
+# picture of any other kind is one.
+A2="$T/agents-home2"
+mkdir -p "$A2/profiles/bot/assets" "$A2/assets"
+: > "$A2/profiles/bot/config.yaml"
+agents2() { "$HERMES/apply-agents.py" --home "$A2" --agents "$AM/agents.yaml" \
+    --models "$AM/models.yaml" "$@"; }
+agents2 --icons skip > "$T/ag-skip.out" 2>&1 || true
+if grep -q '^description: ' "$A2/profile.yaml" 2>/dev/null \
+        && grep -q '^display_name: Bot$' "$A2/profiles/bot/profile.yaml" 2>/dev/null \
+        && ! grep -q 'ui_meta\|imageKind' "$A2/profile.yaml" "$A2/profiles/bot/profile.yaml" \
+        && [ -z "$(find "$A2" -name 'avatar.*')" ] && ! grep -q '\.look' "$T/ag-skip.out"; then
+    ok "--icons skip writes the descriptions and leaves looks out"
+else
+    fail "--icons skip writes the descriptions and leaves looks out"
+fi
+cp "$AM/icons/face.png" "$A2/assets/avatar.png"
+printf 'not really a jpeg' > "$A2/profiles/bot/assets/avatar.jpg"
+agents2 > "$T/ag-seed2.out" 2>&1 || true
+kept="$(find "$A2/backups/config" -name 'avatar.png.deploy.*' 2>/dev/null || true)"
+if cmp -s "$A2/assets/avatar.png" "$AM/icons/a.png" && grep -q 'imageKind: photo' "$A2/profile.yaml"; then
+    ok "a 160x160 placeholder is not a look of its own: the agent is seeded"
+else
+    fail "a 160x160 placeholder is not a look of its own: the agent is seeded"
+fi
+[ -n "$kept" ] && cmp -s "$kept" "$AM/icons/face.png" \
+    && ok "the picture that was replaced is kept" || fail "the picture that was replaced is kept"
+if [ ! -e "$A2/profiles/bot/assets/avatar.png" ] && ! grep -q 'ui_meta' "$A2/profiles/bot/profile.yaml" \
+        && grep -q '^bot\.look: .*left alone' "$T/ag-seed2.out"; then
+    ok "a picture uploaded from an app is a look of its own: the agent is left alone"
+else
+    fail "a picture uploaded from an app is a look of its own: the agent is left alone"
+fi
+
+# A profile.yaml this cannot read safely stops the run before any agent
+# is written: here the default agent has no profile.yaml yet and would get
+# one, and must not.
+A3="$T/agents-home3"
+mkdir -p "$A3/profiles/bot"
+: > "$A3/profiles/bot/config.yaml"
+live_refused() {  # live_refused <description> <the profile's profile.yaml, as a printf format>
+    # shellcheck disable=SC2059  # the files are format strings on purpose
+    printf -- "$2" > "$A3/profiles/bot/profile.yaml"
+    snapshot "$A3" > "$T/ag-bad.snap"
+    if "$HERMES/apply-agents.py" --home "$A3" --agents "$AM/agents.yaml" --models "$AM/models.yaml" \
+            > "$T/ag-bad.out" 2>&1 || grep -q Traceback "$T/ag-bad.out"; then
+        fail "$1"; sed 's/^/        /' "$T/ag-bad.out" | tail -5
+    elif unchanged "$A3" "$T/ag-bad.snap" && grep -q 'nothing written' "$T/ag-bad.out"; then
+        ok "$1"
+    else
+        fail "$1"
+    fi
+}
+live_refused "an unparseable profile.yaml is refused, and no agent is written" \
+    'description: x\n bad-indent: y\n'
+live_refused "a profile.yaml with a duplicate key is refused, and no agent is written" \
+    'description: a\nui_meta: {}\ndescription: b\n'
+live_refused "a profile.yaml whose ui_meta is not a mapping is refused, and no agent is written" \
+    'description: a\nui_meta: [1]\n'
+live_refused "a profile.yaml that is not a mapping is refused, and no agent is written" \
+    '- a\n- b\n'
+
+# An apply that stopped between an agent's two files leaves the repo's
+# picture and no look keys. The next ordinary run has to finish it, not
+# take the picture for a look set in an app.
+A4="$T/agents-home4"
+mkdir -p "$A4/profiles/bot/assets"
+: > "$A4/profiles/bot/config.yaml"
+cp "$AM/icons/b.png" "$A4/profiles/bot/assets/avatar.png"
+"$HERMES/apply-agents.py" --home "$A4" --agents "$AM/agents.yaml" --models "$AM/models.yaml" \
+    > "$T/ag-half.out" 2>&1 || true
+if grep -q 'imageKind: photo' "$A4/profiles/bot/profile.yaml" 2>/dev/null \
+        && ! grep -q '^bot\.look: .*left alone' "$T/ag-half.out"; then
+    ok "a seed run finishes a look whose picture was written and whose keys were not"
+else
+    fail "a seed run finishes a look whose picture was written and whose keys were not"
+fi
+
+# A file error ends in one line that names what was finished, not in a
+# traceback: here the second agent's directory cannot be written to.
+if [ "$(id -u)" -ne 0 ]; then
+    A5="$T/agents-home5"
+    mkdir -p "$A5/profiles/bot"
+    : > "$A5/profiles/bot/config.yaml"
+    chmod 555 "$A5/profiles/bot"
+    if "$HERMES/apply-agents.py" --home "$A5" --agents "$AM/agents.yaml" --models "$AM/models.yaml" \
+            > "$T/ag-oserr.out" 2>&1; then
+        fail "a directory that cannot be written to stops the run"
+    elif ! grep -q Traceback "$T/ag-oserr.out" \
+            && grep -q 'stopped at bot; finished before it: default' "$T/ag-oserr.out"; then
+        ok "a directory that cannot be written to stops the run in one line naming what was finished"
+    else
+        fail "a directory that cannot be written to stops the run in one line naming what was finished"
+        sed 's/^/        /' "$T/ag-oserr.out" | tail -5
+    fi
+    chmod 755 "$A5/profiles/bot"
+    A6="$T/agents-home6"
+    mkdir -p "$A6/profiles/bot"
+    : > "$A6/profiles/bot/config.yaml"
+    printf 'description: x\n' > "$A6/profiles/bot/profile.yaml"
+    chmod 000 "$A6/profiles/bot/profile.yaml"
+    if "$HERMES/apply-agents.py" --home "$A6" --agents "$AM/agents.yaml" --models "$AM/models.yaml" \
+            > "$T/ag-oserr2.out" 2>&1; then
+        fail "a profile.yaml that cannot be read stops the run before anything is written"
+    elif ! grep -q Traceback "$T/ag-oserr2.out" && grep -q 'nothing written' "$T/ag-oserr2.out" \
+            && [ ! -e "$A6/profile.yaml" ]; then
+        ok "a profile.yaml that cannot be read stops the run before anything is written"
+    else
+        fail "a profile.yaml that cannot be read stops the run before anything is written"
+        sed 's/^/        /' "$T/ag-oserr2.out" | tail -5
+    fi
+    chmod 644 "$A6/profiles/bot/profile.yaml"
+fi
+
+# A profile directory with no config.yaml is not one `hermes profile
+# create` can provision, and the advice has to say so.
+A7="$T/agents-home7"
+mkdir -p "$A7/profiles/absent"
+"$HERMES/apply-agents.py" --home "$A7" --agents "$AM/agents.yaml" --models "$AM/models.yaml" \
+    --dry-run > "$T/ag-noconf.out" 2>&1 || true
+expect "a profile directory with no config.yaml gets the advice that fits it" \
+    '^absent: .*has no config.yaml -- restore it' "$T/ag-noconf.out"
+
+# What the writer does that a run of the script cannot show: a file that
+# changed after it was read, two changes inside one second, and more
+# backups than are kept.
+python3 -B - "$HERMES/apply-agents.py" "$T/ag-race" <<'PY' > "$T/ag-race.out" 2>&1 || true
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("apply_agents", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+tmp = pathlib.Path(sys.argv[2])
+tmp.mkdir()
+target, backups = tmp / "profile.yaml", tmp / "backups"
+target.write_text("saved by an app a moment ago\n")
+try:
+    m.replace_file(target, b"merged from what was read\n", b"what was read\n", backups)
+    refused = False
+except SystemExit:
+    refused = True
+left = sorted(p.name for p in tmp.rglob("*") if p.is_file())
+checks = {
+    "a file that changed after it was read is not overwritten, and nothing is left behind":
+        refused and target.read_text() == "saved by an app a moment ago\n"
+        and left == ["profile.yaml"],
+}
+def kept():
+    return [p.read_bytes() for p in sorted(backups.glob("profile.yaml.deploy.*"))]
+m.time.strftime = lambda fmt: "20261222-120000"
+target.write_bytes(b"0")
+m.replace_file(target, b"1", b"0", backups)
+m.replace_file(target, b"2", b"1", backups)
+checks["two changes inside one second keep a backup each"] = kept() == [b"0", b"1"]
+for n in range(2, 9):
+    m.time.strftime = lambda fmt, n=n: f"20261222-12000{n}"
+    m.replace_file(target, str(n + 1).encode(), str(n).encode(), backups)
+checks["only the five newest backups are kept"] = kept() == [b"4", b"5", b"6", b"7", b"8"]
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/ag-race.out"
+grep -q '^FAIL\|Traceback' "$T/ag-race.out" && FAILED=1
+[ -s "$T/ag-race.out" ] || fail "changed-file assertion ran"
+
+# What the loader refuses, each in one line and before anything is written.
+refused_manifest() {  # refused_manifest <description> <pattern> <python statement changing the agents mapping a>
+    python3 - "$AM/agents.yaml" "$AM/bad.yaml" "$3" <<'PY'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+a = d["agents"]
+exec(sys.argv[3])
+yaml.safe_dump(d, open(sys.argv[2], "w"), allow_unicode=True)
+PY
+    snapshot "$A3" > "$T/ag-bad.snap"
+    if "$HERMES/apply-agents.py" --home "$A3" --agents "$AM/bad.yaml" --models "$AM/models.yaml" \
+            > "$T/ag-bad.out" 2>&1 || grep -q Traceback "$T/ag-bad.out" \
+            || ! unchanged "$A3" "$T/ag-bad.snap"; then
+        fail "$1"; sed 's/^/        /' "$T/ag-bad.out" | tail -5
+    else
+        expect "$1" "$2" "$T/ag-bad.out"
+    fi
+}
+rm "$A3/profiles/bot/profile.yaml"
+refused_manifest "an agent models.yaml does not declare is refused" \
+    'stranger: not an agent' 'a["stranger"] = dict(a["bot"])'
+refused_manifest "a declared agent with no entry is refused" \
+    'no entry for absent' 'del a["absent"]'
+refused_manifest "an unknown key is refused" \
+    'bot: unknown key shape' 'a["bot"]["shape"] = "hexagon"'
+refused_manifest "a description the roster line would cut is refused, counted with the name in front" \
+    'bot: the description makes a roster line of 161 characters' 'a["bot"]["description"] = "x" * 155'
+refused_manifest "an @ in a value is refused" \
+    'bot: description holds an "@" or an em dash' 'a["bot"]["description"] = "Ask @default first."'
+refused_manifest "an em dash in a value is refused" \
+    'bot: display_name holds an "@" or an em dash' 'a["bot"]["display_name"] = "Bot \u2014 two"'
+refused_manifest "a colour that is not #rrggbb is refused" \
+    "bot: color must be '#rrggbb'" 'a["bot"]["color"] = "blue"'
+refused_manifest "a colour YAML read as a comment is refused" \
+    'bot: color is missing or is not a string -- quote it' 'a["bot"]["color"] = None'
+refused_manifest "an icon that is missing is refused" \
+    'bot: icon .*nowhere\.png cannot be read' 'a["bot"]["icon"] = "icons/nowhere.png"'
+refused_manifest "an icon that is not a PNG is refused" \
+    'bot: icon .* is not a PNG' 'a["bot"]["icon"] = "agents.yaml"'
+refused_manifest "an icon over 2 MB is refused" \
+    'bot: icon .*big\.png is 20[0-9]* bytes' 'a["bot"]["icon"] = "icons/big.png"'
+refused_manifest "a 160x160 icon is refused" \
+    'bot: icon .*face\.png is 160x160' 'a["bot"]["icon"] = "icons/face.png"'
+refused_manifest "a display name for the default agent is refused" \
+    'default: display_name is not for the default agent' 'a["default"]["display_name"] = "Hermes"'
+refused_manifest "a display name longer than Hermes allows is refused" \
+    'bot: display_name is 65 characters' 'a["bot"]["display_name"] = "B" * 65'
+
+# The repo's own files. Read straight from the YAML, not through
+# apply-agents.py, so that these do not pass merely by sharing its code.
+python3 - "$HERMES" <<'PY' > "$T/ag-repo.out" 2>&1 || true
+import struct, sys, yaml
+from pathlib import Path
+hermes = Path(sys.argv[1])
+agents = yaml.safe_load((hermes / "agents.yaml").read_text())["agents"]
+models = yaml.safe_load((hermes / "models.yaml").read_text())
+declared = [name for name in models["profile_overrides"] if name not in ("_default", "default")]
+routes = {route["name"]: route["description"]
+          for route in models["delegation"]["backends"]["profile_routes"]["profiles"]}
+def size(path):
+    data = path.read_bytes()
+    return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else None
+def roster_line(name, entry):
+    # The name an app puts in front, Hermes' separator, the description.
+    label = entry.get("display_name") or ("Hermes" if name == "default" else "")
+    return " \u2014 ".join(part for part in (label, entry["description"]) if part)
+def first_sentence(text):
+    return text.split(". ")[0]
+icons = [hermes / entry["icon"] for entry in agents.values()]
+checks = {
+    "agents.yaml names the default agent and every profile models.yaml declares":
+        sorted(agents) == sorted(["default", *declared]),
+    "every description fits a teammate's roster line, name included":
+        all(len(roster_line(name, entry)) <= 160 for name, entry in agents.items()),
+    "every committed picture is a 256x256 PNG of a few tens of kilobytes":
+        len(set(icons)) == len(agents)
+        and all(size(icon) == (256, 256) and icon.stat().st_size < 100_000 for icon in icons),
+    "and has the SVG it is rendered from":
+        all(icon.with_suffix(".svg").is_file() for icon in icons),
+    "each delegation route in models.yaml is the short form of that agent's description":
+        bool(routes) and all(
+            name in agents
+            and first_sentence(text) == first_sentence(agents[name]["description"])
+            and text[len(first_sentence(text)):].startswith(". Not ")
+            for name, text in routes.items()),
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/ag-repo.out"
+grep -q '^FAIL\|Traceback' "$T/ag-repo.out" && FAILED=1
+[ -s "$T/ag-repo.out" ] || fail "repo agent assertions ran"
+"$HERMES/apply-agents.py" --home "$A3" --dry-run > "$T/ag-real.out" 2>&1 \
+    && ok "the apply accepts the repo's own agents.yaml" \
+    || { fail "the apply accepts the repo's own agents.yaml"; sed 's/^/        /' "$T/ag-real.out" | tail -5; }
+
 echo "== sync-secrets.sh"
 cp "$HERE/dotfiles.fixture" "$T/dotfiles"
 cp "$HERE/agent-env.fixture" "$T/agent"

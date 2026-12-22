@@ -10,8 +10,8 @@
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
 # the model routing, the MCP servers, the gateway's listeners, the plugins
-# each agent needs, the credential sync, the health scripts, and the
-# dashboard's tailscale serve entry.
+# each agent needs, what each agent is for and is called, the credential
+# sync, the health scripts, and the dashboard's tailscale serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -35,8 +35,9 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
 computer-use, approval, voice and gateway overlays, the plugins each agent
-needs from plugins.yaml, the credential sync, the health scripts, and the
-dashboard's tailscale serve entry.
+needs from plugins.yaml, the agents' descriptions and names from
+agents.yaml, the credential sync, the health scripts, and the dashboard's
+tailscale serve entry.
 
 Options:
   --dry-run     Show what would change without writing anything.
@@ -226,6 +227,19 @@ else
     "${SCRIPT_DIR}/apply-model-config.py" ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"} | sed 's/^/    /'
 fi
 
+# What each agent is for and what it is called (agents.yaml), which
+# models read to route work, and a first look for an agent that has none.
+# `hermes profile create` writes none of it, so this comes after the
+# profiles above exist. A look that was set in an app is left alone.
+# Nothing here needs the restart: Hermes reads a profile.yaml again
+# whenever the file changes.
+echo "==> Applying the agents' descriptions, names and looks..."
+if $DRY_RUN; then
+    "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" --dry-run | sed 's/^/    /'
+else
+    "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" | sed 's/^/    /'
+fi
+
 # The agent calls these by absolute path from cron jobs and from chat, so
 # they have to exist under the workspace regardless of where this repo is
 # checked out.
@@ -375,6 +389,14 @@ fi
 # checked against plugins.yaml, from its files and from what Hermes
 # itself reports.
 if ! check_plugins; then
+    STATUS=1
+fi
+
+# The descriptions are prompt text, and one click on the Kanban panel's
+# "Auto" button replaces one with a generated text. A description or a
+# display name that is not agents.yaml's fails here; a look changed in an
+# app is only noted.
+if ! "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" --check | sed 's/^/    /'; then
     STATUS=1
 fi
 

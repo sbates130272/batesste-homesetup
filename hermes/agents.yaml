@@ -1,0 +1,87 @@
+# What each agent is for, what it is called and what it looks like.
+#
+# Every agent keeps these in a profile.yaml of its own: ~/.hermes for the
+# default agent, ~/.hermes/profiles/<name> for the others. Hermes and the
+# apps write that file and `hermes profile create` does not, so until
+# December 2026 a rebuilt machine came back with agents that had no
+# description, no name and a picture drawn from a hash of the folder
+# name. apply-agents.py writes what is below into those files and
+# deploy.sh runs it on every deploy.
+#
+# There is one entry for `default` and one for every profile models.yaml
+# declares under profile_overrides. A file that names another agent, or
+# leaves one out, is refused.
+#
+#   description   what the agent is for. Models read it, so it is prompt
+#                 text, not a label:
+#                   - the kanban decomposer reads the whole of it, for
+#                     every agent, to choose who gets a task;
+#                   - each Bot Chat prompt lists every teammate on one
+#                     line (the name the apps show, then this text) and
+#                     cuts that line at 160 characters. The apply counts
+#                     the line the way Hermes builds it and refuses a
+#                     description that would be cut.
+#                 The apps show it too, under an agent's name when it has
+#                 no message to show. Say what the agent has today, and
+#                 where the work it cannot do should go instead.
+#   display_name  the name `hermes profile list` and the apps show for a
+#                 profile. Not for `default`: that agent goes by its Bot
+#                 Mode title, "Hermes", which is set in an app.
+#   color, icon   the look: a tint as '#rrggbb' (quoted, or YAML reads it
+#                 as a comment) and a PNG beside this file. A picture is
+#                 the one look Hermex, the Webapp and the desktop app all
+#                 draw the same way; a shape or a piece of the Webapp's
+#                 own artwork shows in some of them and not the others.
+#                 The pictures are rendered from the SVGs in agent-icons/
+#                 by agent-icons/render.sh.
+#
+# The description and the display name are this file's: a change made in
+# an app is replaced by the next deploy, and `./apply-agents.py --check`
+# fails on a difference. The look is only seeded. It is written for an
+# agent that has none of its own yet, and one changed in an app is left
+# alone and reported, until `./apply-agents.py --icons force` puts this
+# one back. A colour or a picture changed here needs that command too.
+#
+# The delegation routes in models.yaml (delegation.backends.profile_routes)
+# carry a short form of the same three descriptions for the default agent
+# to read. Change both together; tests/run.sh holds them to the same
+# first sentence.
+#
+# Two rules, because this repository is public: no family member's name
+# and no e-mail address, in a description or anywhere else here. The
+# apply refuses an "@" in any value. Nothing can check a name, so do not
+# copy a description back from the box without reading it.
+
+agents:
+  default:
+    description: >-
+      Default agent: planning, hard debugging, GitHub, finances, calendar,
+      Home Assistant and scheduled jobs. Small code tasks go to coder.
+    color: '#f59e0b'
+    icon: agent-icons/default.png
+
+  coder:
+    display_name: Coder
+    description: >-
+      Small, well-scoped code tasks: boilerplate, small refactors, test
+      fixes. Design, hard debugging and images go to the default agent.
+    color: '#3b82f6'
+    icon: agent-icons/coder.png
+
+  homelab:
+    display_name: Homelab
+    description: >-
+      Quick home lab lookups over shell: service status, disk space,
+      recent logs. The daily health check, Docker and Grafana work go to
+      the default agent.
+    color: '#22c55e'
+    icon: agent-icons/homelab.png
+
+  life:
+    display_name: Life
+    description: >-
+      General chat and web lookups for everyday personal questions.
+      Finances, the calendar, Home Assistant and the morning briefing go
+      to the default agent.
+    color: '#ec4899'
+    icon: agent-icons/life.png

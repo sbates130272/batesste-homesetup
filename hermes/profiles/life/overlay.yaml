@@ -1,6 +1,9 @@
-# Profile-specific overlay for the life admin bot.
-# Handles personal queries via WhatsApp/Telegram, fires daily briefings,
-# manages Firefly III balances and Apple Calendar events.
+# Profile-specific overlay for the life bot.
+# General chat and web lookups for everyday personal questions. It has
+# no MCP servers, no messaging channel and no scheduled jobs. Firefly
+# III, the calendar, Home Assistant, WhatsApp and the morning briefing
+# are the default agent's (../agents.yaml says so to the models that
+# route work).
 #
 # Routing lives in ../models.yaml profile_overrides; this file is for
 # everything else the profile needs, and nothing else needs.
