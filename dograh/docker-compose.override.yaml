@@ -49,10 +49,19 @@
 # from the internet. CLOUDFLARED_METRICS_URL is blanked below so the API
 # skips its quick-tunnel URL lookup (our backend endpoint is non-public).
 #
-# If browser calls connect but carry no audio (iceConnectionState: failed),
-# TURN may be needed: that requires dograh's scripts/ + deploy/ bundle and
-# the "local-turn" profile (see docs.dograh.com Option 1). coturn's ports
-# (3478/5349 tcp+udp, 49152-49200 udp) are currently free on this box.
+# Call audio, and the relay for a browser that is not on the tailnet:
+#   A call's audio is WebRTC: UDP, straight from the browser to the api
+#   container. A tailnet device can send that. A browser that reaches this
+#   box only through SSH forwards cannot: a forward carries TCP, so the
+#   call connected and stayed silent (amd-laptop, 2026-12-21). The `turn`
+#   service below is a relay (coturn) that takes the audio over TCP on
+#   127.0.0.1:3478, which one more forward (-L 3478:127.0.0.1:3478)
+#   carries, and passes it to the api container over the Docker network.
+#   It publishes that one loopback port and nothing else, so the rule
+#   above holds. It is not the vendor's "local-turn" profile, which
+#   publishes its ports on every interface and needs a scripts/ + deploy/
+#   bundle this folder does not carry; hence a service of another name.
+#   The relay's secret is TURN_SECRET in .env, made by deploy.sh.
 #
 # Note: !override is a Compose-spec merge tag (not standard YAML) — editors'
 # YAML linters flag it, but `docker compose config` accepts it. Verify with:
@@ -102,10 +111,12 @@ services:
       # itself; amd-laptop does, with a hosts entry and SSH forwards. To
       # go back to tunnel-only access, set the three to
       # http://localhost:8000 / :19000 / :3010 and re-run deploy.sh.
-      # SERVER_IP (raw Tailscale IP) still lets the API classify this as a
-      # Tailscale/private deployment for ICE candidate filtering, and
-      # PUBLIC_HOST feeds the TURN_HOST derivation if coturn is enabled
-      # later (see api/constants.py).
+      # SERVER_IP and PUBLIC_HOST are the raw Tailscale IP. Neither
+      # changes what the api offers for audio here: the vendor file runs
+      # it in its "local" environment, where no ICE candidate is filtered
+      # whatever SERVER_IP says, and TURN_HOST is set below and so is not
+      # derived from PUBLIC_HOST (see api/constants.py and
+      # api/routes/webrtc_signaling.py in the image).
       BACKEND_API_ENDPOINT: "https://dograh.fold-leaffish.ts.net:8000"
       MINIO_PUBLIC_ENDPOINT: "https://dograh.fold-leaffish.ts.net:19000"
       UI_APP_URL: "https://dograh.fold-leaffish.ts.net:3010"
@@ -120,6 +131,39 @@ services:
       # Outbound telemetry (PostHog) off — homelab default; flip to true to
       # match vendor behaviour.
       ENABLE_TELEMETRY: "false"
+      # The relay (see `turn` below). With these the api hands a browser
+      # the address turn:127.0.0.1:3478 and a short-lived credential made
+      # from TURN_SECRET. 127.0.0.1 is the browser's own machine: on
+      # amd-laptop that is the SSH forward; on a tailnet device nothing
+      # listens there, the attempt fails at once and the call goes direct
+      # as before. The api's own attempt at that address fails the same
+      # way inside its container, so what it offers is unchanged.
+      # TURN_TLS_PORT 0: the relay speaks no TLS (the forward is the
+      # encryption), so no turns: address is handed out.
+      # FORCE_TURN_RELAY must stay false: it applies to every caller, and
+      # the api has no relay of its own, so "relay only" would leave it
+      # with nothing to offer and end every call.
+      ENABLE_COTURN: "true"
+      TURN_HOST: "127.0.0.1"
+      TURN_TLS_PORT: "0"
+      FORCE_TURN_RELAY: "false"
+    restart: unless-stopped
+
+  turn:
+    # coturn, as a TURN relay over TCP for a browser behind SSH forwards.
+    # The image's default command adds --external-ip from a lookup on the
+    # internet; this one names the config file and nothing else, so the
+    # relay address is the container's own on app-network, which is where
+    # the api container is.
+    image: coturn/coturn:4.8.0
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    configs:
+      - source: turnserver
+        target: /etc/coturn/turnserver.conf
+    networks:
+      - app-network
+    ports:
+      - "127.0.0.1:3478:3478/tcp"
     restart: unless-stopped
 
   ui:
@@ -128,3 +172,31 @@ services:
     environment:
       ENABLE_TELEMETRY: "false"
     restart: unless-stopped
+
+configs:
+  # Written into the container by Compose; the secret comes from .env and
+  # is in no tracked file. An unset TURN_SECRET stops the deploy here: a
+  # relay with an empty secret would start, and the api would then hand
+  # out no credential, which looks from a browser like a broken forward.
+  turnserver:
+    content: |
+      listening-port=3478
+      min-port=49152
+      max-port=49200
+      realm=dograh.fold-leaffish.ts.net
+      use-auth-secret
+      static-auth-secret=${TURN_SECRET:?TURN_SECRET is not set in dograh/.env (deploy.sh makes it)}
+      fingerprint
+      no-cli
+      no-tls
+      no-dtls
+      no-multicast-peers
+      no-tcp-relay
+      log-file=stdout
+      simple-log
+      # Relay only to Docker's own address ranges, which is where the api
+      # container is: a credential must not be a way to reach the LAN or
+      # the internet through this box. An allowed range wins over a
+      # denied one.
+      allowed-peer-ip=172.16.0.0-172.31.255.255
+      denied-peer-ip=0.0.0.0-255.255.255.255
