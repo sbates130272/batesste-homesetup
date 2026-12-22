@@ -1178,3 +1178,23 @@ hermes -p coder chat -q 'Reply: OK'   # quick model check
   carries its own single fallback to `snoc-strix`, because its primary
   host is the one that is often powered off. Image generation
   (`Flux-2-Klein-4B`) is a separate Lemonade slot, not a profile concern.
+
+### Delegation routes
+
+The `advanced-delegation` plugin (enabled in [`gateway.yaml`](./gateway.yaml))
+gives `delegate_task` per-child routing, declared in `models.yaml` under
+`delegation.backend` / `delegation.backends` so every apply re-asserts it:
+
+- **Model routes** (the active mode): `fast` runs a child on the 4B FLM,
+  which serves from strix's **NPU** — a compute unit beside the GPU, so
+  delegated work there does not slow the main model; `code` runs it on
+  MiniCPM5-15B on snoc-gaming with the strix 4B as the route's own
+  fallback; a task that picks no route runs on the parent's model, the
+  resident 35B.
+- **Profile routes** (configured; `/delegation` switches to them): a child
+  runs *as* coder, homelab or life, with that profile's own config, skills
+  and fallback chains.
+
+Route edits made through `hermes delegation config` land in the live
+config; the next `./deploy.sh` overwrites them from `models.yaml`, like
+everything else here.

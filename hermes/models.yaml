@@ -190,12 +190,72 @@ fallback_providers:
   - provider: snoc-gaming
     model: MiniCPM5-15B-A2.5B-GGUF-Q4_K_M
 
-# Subagents get the main model. It is resident, so it costs no memory,
-# and a second model for delegation is exactly the GTT this box does not
-# have.
+# Subagent routing, two layers.
+#
+#   - Un-routed tasks run on the parent's model: the resident 35B on
+#     strix. A second GPU-resident model is exactly the GTT this box
+#     does not have, so that stays the default and always was.
+#   - The routes below (advanced-delegation plugin, enabled in
+#     gateway.yaml) add per-child choices. `fast` runs a task on the
+#     4B FLM, which serves from strix's NPU (flm/npu/flm-real, checked
+#     2026-12-21) -- a compute unit beside the GPU, so delegated work
+#     there does not slow the main model at all. `code` runs it on the
+#     gaming PC's 15B, carrying the same strix fallback the coder
+#     profile does, because that host is powered off much of the time.
+#
+# The profile_routes block configures the plugin's other mode -- a child
+# runs AS one of the fleet profiles, with that profile's config, skills
+# and chains. It is configured but not active: `backend` picks the live
+# mode, and /delegation in a chat switches. Route edits made through
+# `hermes delegation config` land in the live config and the next apply
+# overwrites them from here, like everything this folder owns.
+#
+# Codified 2026-12-20 (the limits below were live-config-only values a
+# rewrite can drop -- the failure mode this folder exists to prevent)
+# and 2026-12-21 (the routes). fallback_providers is the children's
+# chain when even a chosen route cannot be served.
 delegation:
   provider: snoc-strix
   model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
+  fallback_providers:
+    - provider: snoc-strix
+      model: qwen3.5-4b-FLM
+    # Same logic as the main agent's chain: FLM for a loom-only failure
+    # on a healthy strix, the laptop's copy of the same model for losing
+    # strix entirely.
+    - provider: amd-laptop
+      model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
+  child_timeout_seconds: 600
+  max_concurrent_children: 6
+  max_spawn_depth: 2
+  # Which advanced-delegation mode is live: default | model_map |
+  # profile_routes. In model_map a task that picks no route runs on the
+  # parent's model, so this adds options without moving the default.
+  backend: model_map
+  backends:
+    model_map:
+      options:
+        - name: fast
+          description: Cheap and quick, and free beside the main model -- it runs on strix's NPU, not its GPU. Lookups, summaries, simple edits, file scans; anything that can run in parallel with a main-model turn.
+          provider: snoc-strix
+          model: qwen3.5-4b-FLM
+        - name: code
+          description: Fast code iteration on the gaming PC -- boilerplate, CI fixes, small refactors. Falls back to the strix 4B when that host is powered off, which it often is.
+          provider: snoc-gaming
+          model: MiniCPM5-15B-A2.5B-GGUF-Q4_K_M
+          fallback_providers:
+            - provider: snoc-strix
+              model: qwen3.5-4b-FLM
+    profile_routes:
+      # Configured, not active (backend above picks model_map). Under
+      # /delegation a child then runs AS the named profile.
+      profiles:
+        - name: coder
+          description: Writes and refactors code; runs tests and CI fixes.
+        - name: homelab
+          description: Homelab operations -- health checks, Docker, dashboards.
+        - name: life
+          description: Personal life -- finance, calendar, family scheduling.
 
 # Both keys name a profile, and a name that no longer exists fails soft
 # in two different ways: orchestrator_profile silently falls back to the

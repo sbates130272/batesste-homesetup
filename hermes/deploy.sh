@@ -308,6 +308,23 @@ if ! "${SCRIPT_DIR}/scripts/fallback_check.sh" | sed 's/^/    /'; then
     STATUS=1
 fi
 
+# The delegation routes are a decision this repo owns too (models.yaml,
+# delegation.backends), and the rewrite that dropped fallback_providers
+# once can drop them the same way. Assert they are in the live config,
+# not merely written by the apply above.
+if ! python3 - "${HERMES_HOME}/config.yaml" <<'PY'
+import sys, yaml
+c = yaml.safe_load(open(sys.argv[1])) or {}
+d = c.get("delegation") or {}
+routes = {o.get("name")
+          for o in ((d.get("backends") or {}).get("model_map") or {}).get("options") or []}
+sys.exit(0 if d.get("backend") == "model_map" and {"fast", "code"} <= routes else 1)
+PY
+then
+    echo "    delegation routes: backend or fast/code missing from the live config"
+    STATUS=1
+fi
+
 if [[ ${STATUS} -ne 0 ]]; then
     echo "==> Deploy finished with failures. Check:"
     echo "    journalctl --user -u hermes-gateway -n 50"
