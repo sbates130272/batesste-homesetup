@@ -78,6 +78,29 @@ run() {
     if $DRY_RUN; then echo "[dry-run] $*"; else "$@"; fi
 }
 
+# Every file this script replaces is kept first, the way the config and
+# .env writers already do. The agent edits its workspace scripts and
+# plugins in place; without this a deploy would overwrite such an edit
+# with the repo copy and leave nothing to compare against.
+BACKUP_ROOT="${HERMES_HOME}/backups/deploy/$(date +%Y%m%d-%H%M%S)"
+install_file() {  # install_file <mode> <src> <dst>
+    local mode="$1" src="$2" dst="$3" name kept
+    name="$(basename "$dst")"
+    if cmp -s "$src" "$dst"; then
+        echo "    ${name} (unchanged)"
+        return 0
+    fi
+    if [[ -e "$dst" ]]; then
+        kept="${BACKUP_ROOT}/${dst#"${HERMES_HOME}"/}"
+        echo "    ${name} (replaced; previous copy: ${kept})"
+        run mkdir -p "$(dirname "$kept")"
+        run cp -p "$dst" "$kept"
+    else
+        echo "    ${name}"
+    fi
+    run install -m "$mode" "$src" "$dst"
+}
+
 if [[ ! -d "${HERMES_HOME}" ]]; then
     echo "Error: ${HERMES_HOME} does not exist -- Hermes is not installed here." >&2
     echo "Install it first (see README.md), then re-run this script." >&2
@@ -175,13 +198,7 @@ echo "==> Installing workspace health scripts..."
 run mkdir -p "${WORKSPACE_SCRIPTS}"
 for f in "${SCRIPT_DIR}"/scripts/*.sh; do
     [[ -f "$f" ]] || continue
-    name="$(basename "$f")"
-    if cmp -s "$f" "${WORKSPACE_SCRIPTS}/${name}"; then
-        echo "    ${name} (unchanged)"
-        continue
-    fi
-    echo "    ${name}"
-    run install -m 0755 "$f" "${WORKSPACE_SCRIPTS}/${name}"
+    install_file 0755 "$f" "${WORKSPACE_SCRIPTS}/$(basename "$f")"
 done
 
 # The rooms and devices the agent is told about, generated from
@@ -191,12 +208,7 @@ HOUSE_MD="${SCRIPT_DIR}/../house/generated/house.md"
 SKILL_REFS="${HERMES_HOME}/skills/custom/homesetup-reference/references"
 if [[ -f "${HOUSE_MD}" && -d "${SKILL_REFS}" ]]; then
     echo "==> Installing the house reference..."
-    if cmp -s "${HOUSE_MD}" "${SKILL_REFS}/house.md"; then
-        echo "    house.md (unchanged)"
-    else
-        echo "    house.md"
-        run install -m 0644 "${HOUSE_MD}" "${SKILL_REFS}/house.md"
-    fi
+    install_file 0644 "${HOUSE_MD}" "${SKILL_REFS}/house.md"
 fi
 
 # The dashboard's way into the tailnet: svc:hermes, a Tailscale service

@@ -41,6 +41,39 @@ rewrite on the way to schema v56 dropped `mcp_servers`,
 `~/.hermes/config.yaml` without a word, and nothing noticed for two days
 because nothing was run. Everything it dropped was still in this folder.
 
+## What a deploy will not do to `~/.hermes`
+
+The deploy writes into an install it does not own, so it is held to a
+few rules, and `tests/run.sh` checks the ones that can be checked
+offline:
+
+- **It merges, it does not rebuild.** Only keys an overlay names are
+  touched. A live `config.yaml` that is empty or does not parse is left
+  exactly as found and the deploy stops: merging into nothing would
+  write back a file holding this folder's keys and none of Hermes' own.
+- **It drops nothing it does not own.** An apply that would remove a
+  top-level key, or a plugin from `plugins.enabled`, refuses to write.
+  The two deliberate exceptions are `mcp_servers` and
+  `command_allowlist`, which are replaced whole — a server or an
+  "always" approval added on the box and not in this folder is gone
+  after the next deploy, and the dry run shows it going.
+- **It does not write over a save it did not see.** If `config.yaml`
+  changes between the read and the write, nothing is written.
+- **Everything it replaces is kept.** `config.yaml` and `.env` go to
+  `~/.hermes/backups/config/`; a workspace script or plugin file that
+  differs from the repo copy goes to `~/.hermes/backups/deploy/<time>/`
+  before it is overwritten.
+
+None of that protects a setting this folder does not carry. On
+2026-12-20 Hermes set the live config aside as corrupt five times in
+half an hour (the first copy has an indentation error at line 371; what
+made the edit is not recorded), rebuilt it each time, and the result had
+an empty `plugins.enabled` and none of sixteen top-level sections the
+earlier file had (`timezone`, `sessions`, `terminal`, `skills` and
+others). The plugins came back because [`gateway.yaml`](./gateway.yaml)
+names them. The rest did not, because nothing here does; the earlier
+file is `config.yaml.corrupt.20261220-175213` in the backups directory.
+
 ## Installing from nothing
 
 `deploy.sh` assumes an installed Hermes and stops if `~/.hermes` is

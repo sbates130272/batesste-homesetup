@@ -35,6 +35,14 @@ beside this file holds everything else a profile needs. Both are merged into
 ~/.hermes/profiles/<name>/config.yaml -- a profile that was never provisioned
 (`hermes profile create`) is skipped, not created here.
 
+What it will not do, checked on every apply and in --dry-run too: rebuild
+a live config that is empty or does not parse (it exits; a file caught
+mid-rewrite would otherwise come back holding this repo's keys and nothing
+else), drop a top-level key or an enabled plugin it does not own, write a
+result that does not survive a YAML round trip, or overwrite a config that
+changed while it was running. The previous version is kept under
+~/.hermes/backups/config/ before any write.
+
 Usage:
     ./apply-model-config.py [--dry-run] [--config PATH] [--models PATH]
                             [--mcp PATH] [--computer-use PATH]
@@ -141,6 +149,38 @@ def normalize_profile_override(spec, default_provider):
             spec.get("fallback") or None)
 
 
+def load_live(path):
+    """The live config as (text, mapping), or exit without touching it.
+
+    Deliberately not `or {}`. Hermes rewrites this file itself, and on
+    2026-12-20 it set it aside as corrupt five times in half an hour. An
+    apply that read it empty in such a moment would merge the overlays
+    into nothing and write back a config with this repo's keys and no
+    others -- no dashboard login, no platforms.
+    """
+    raw = path.read_text()
+    try:
+        config = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        problem = str(exc).splitlines()[0]
+        sys.exit(f"{path} does not parse ({problem}) -- nothing written. "
+                 f"Fix it or restore one from {path.parent / 'backups' / 'config'}.")
+    if not isinstance(config, dict) or not config:
+        sys.exit(f"{path} is empty or not a mapping -- nothing written. "
+                 f"Refusing to rebuild it from the overlays alone.")
+    return raw, config
+
+
+def check_nothing_lost(before, after, label):
+    """Exit if the merge dropped something this script does not own."""
+    lost = [key for key in before if key not in after and key not in TOP_LEVEL_KEYS_TO_DROP]
+    was = (before.get("plugins") or {}).get("enabled") or []
+    now = (after.get("plugins") or {}).get("enabled") or []
+    lost += [f"plugins.enabled:{name}" for name in was if name not in now]
+    if lost:
+        sys.exit(f"{label}: the merge would drop {', '.join(lost)} -- nothing written")
+
+
 def print_diff(before, after, label):
     diff = difflib.unified_diff(
         yaml.safe_dump(before, sort_keys=False, allow_unicode=True).splitlines(),
@@ -156,7 +196,16 @@ def print_diff(before, after, label):
         print(line)
 
 
-def write_yaml(path, data):
+def render(data, label):
+    text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False,
+                          width=100, allow_unicode=True)
+    if yaml.safe_load(text) != data:
+        sys.exit(f"{label}: the merged config does not survive a YAML round trip "
+                 f"-- nothing written")
+    return text
+
+
+def write_yaml(path, text, raw):
     # Beside Hermes' own config backups, not beside config.yaml: thirty of
     # these had piled up at the top of ~/.hermes by December 2026 because
     # nothing ever removed one.
@@ -167,9 +216,14 @@ def write_yaml(path, data):
     for old in sorted(backup_dir.glob(f"{path.name}.deploy.*"))[:-BACKUP_KEEP]:
         old.unlink()
     tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text(yaml.safe_dump(data, sort_keys=False, default_flow_style=False,
-                                  width=100, allow_unicode=True))
+    tmp.write_text(text)
     os.chmod(tmp, 0o600)
+    # Hermes saves this file too (an approval answered "always", a plugin
+    # enabled from the dashboard). Replacing it with a merge of what was
+    # read a moment ago would silently undo that save.
+    if path.read_text() != raw:
+        tmp.unlink()
+        sys.exit(f"{path} changed while this was running -- nothing written, run it again")
     tmp.replace(path)
     return backup
 
@@ -184,7 +238,7 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
     position in the file, and a key that jumps to the end rewrites every
     line after it in the diff this prints.
     """
-    config = yaml.safe_load(path.read_text()) or {}
+    raw, config = load_live(path)
     before = copy.deepcopy(config)
     for key in replace_keys:
         if key in overlay and isinstance(config.get(key), dict):
@@ -223,11 +277,13 @@ def apply_to(path, overlay, label, dry_run, replace_keys=()):
         print(f"{label} already matches the overlays -- nothing to do")
         return False
 
+    check_nothing_lost(before, config, label)
+    text = render(config, label)
     print_diff(before, config, label)
     if dry_run:
         return True
 
-    backup = write_yaml(path, config)
+    backup = write_yaml(path, text, raw)
     print(f"\nwrote {path} (previous version at {backup})")
     return True
 

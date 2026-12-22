@@ -76,6 +76,28 @@ backups=$(find "$T/backups/config" -name 'config.yaml.deploy.*' | wc -l)
 [ -z "$(find "$T" -maxdepth 1 -name 'config.yaml.bak*')" ] \
     && ok "no backup beside the config" || fail "no backup beside the config"
 
+# A live config caught empty (Hermes mid-rewrite, a crash) or broken must
+# be left exactly as found: merging into nothing would write back a file
+# holding this repo's keys and none of Hermes' own.
+: > "$T/empty.yaml"
+if "$HERMES/apply-model-config.py" --config "$T/empty.yaml" --profiles "$T/profiles" \
+        > "$T/empty.out" 2>&1; then
+    fail "an empty live config is refused"
+else
+    ok "an empty live config is refused"
+fi
+[ -s "$T/empty.yaml" ] && fail "an empty live config is left alone" || ok "an empty live config is left alone"
+printf 'model:\n  default: x\n bad-indent: y\n' > "$T/broken.yaml"
+cp "$T/broken.yaml" "$T/broken.orig"
+if "$HERMES/apply-model-config.py" --config "$T/broken.yaml" --profiles "$T/profiles" \
+        > "$T/broken.out" 2>&1; then
+    fail "an unparseable live config is refused"
+else
+    ok "an unparseable live config is refused"
+fi
+cmp -s "$T/broken.yaml" "$T/broken.orig" \
+    && ok "an unparseable live config is left alone" || fail "an unparseable live config is left alone"
+
 echo "== profile fleet"
 # The fleet in models.yaml is coder/homelab/life (`default` is the
 # reserved main agent, routed by the model block). A plain apply skips
