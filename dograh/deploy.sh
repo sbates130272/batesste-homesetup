@@ -35,9 +35,14 @@
 #      bridge has its token and Hermes has an API key; the Dograh side
 #      (credential, tools, workflow) is ./hermes-voice-provision.py, run
 #      by hand, because it needs a Dograh API key;
-#   6. the short address of the voice line: a unit that hands out the one
+#   6. the short address of the voice line: a unit that hands out the
 #      page that script writes, and a fourth serve entry, :443, so that
-#      https://dograh.fold-leaffish.ts.net/ opens the voice agent.
+#      https://dograh.fold-leaffish.ts.net/ opens the voice line;
+#   7. the call page that address leads to (voice-line/call.html, one
+#      button that places the call): copied beside the line.json that
+#      script writes, and handed out on the UI's own port at
+#      /hermes-line, because only a page on the UI's address can use the
+#      Dograh login.
 #
 # Part of 1: a relay (coturn, the `turn` service) on 127.0.0.1:3478 for a
 # browser that reaches this box only through SSH forwards, which cannot
@@ -75,6 +80,15 @@ VOICE_SCRIPT=hermes-voice-bridge.py
 LINE_UNIT=batesste-dograh-voice-line.service
 LINE_PAGE="${HOME}/.local/share/batesste-dograh/voice-line/index.html"
 LINE_PORT=3011
+# The call page that one leads to, in a directory of its own below it.
+# The same unit hands it out, and tailscale serve carries that directory,
+# and nothing above it, onto the UI's port at CALL_MOUNT: whatever is
+# served under that path runs as the Dograh UI, with the login of whoever
+# opens it.
+CALL_PAGE=voice-line/call.html
+CALL_DIR="${HOME}/.local/share/batesste-dograh/voice-line/call"
+CALL_MOUNT=/hermes-line
+CALL_URL="https://dograh.fold-leaffish.ts.net:3010${CALL_MOUNT}/"
 # Compose defaults to the placeholder registry "dograhai"; the real images
 # live under ghcr.io/dograh-hq.
 export REGISTRY="${REGISTRY:-ghcr.io/dograh-hq}"
@@ -427,8 +441,9 @@ elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
         run rm -f "${VOICE_LIB}/.restart-pending"
     fi
     run systemctl --user enable --now "${VOICE_UNIT}"
-    # The short address. Only once the page exists: the provisioning
-    # script writes it, with the voice agent's own address in it.
+    # The short address and the call page it leads to. Only once the
+    # short address's page exists: the provisioning script writes it, and
+    # with it the line.json that tells the call page which agent to call.
     if [[ -f "${LINE_PAGE}" ]]; then
         if [[ -f "${UNIT_DIR}/${LINE_UNIT}" ]] && cmp -s "systemd/${LINE_UNIT}" "${UNIT_DIR}/${LINE_UNIT}"; then
             echo "    ${LINE_UNIT} (unchanged)"
@@ -447,6 +462,34 @@ elif why="$(python3 -B "${VOICE_SCRIPT}" --check-config --live 2>&1)"; then
             echo "    :443: creating"
             if ! run tailscale serve --service=svc:dograh --https=443 "http://127.0.0.1:${LINE_PORT}"; then
                 echo "    :443: FAILED (see the serve entries above for why)"
+                SERVE_OK=false
+            fi
+        fi
+        if [[ -f "${CALL_DIR}/index.html" ]] && cmp -s "${CALL_PAGE}" "${CALL_DIR}/index.html"; then
+            echo "    ${CALL_PAGE} (unchanged)"
+        else
+            echo "    ${CALL_PAGE} -> ${CALL_DIR}/index.html"
+            run mkdir -p "${CALL_DIR}"
+            run install -m 0644 "${CALL_PAGE}" "${CALL_DIR}/index.html"
+        fi
+        # A second handler on the UI's port, beside "/". get-config shows
+        # only each port's "/", so this one is read from the serve status.
+        # Its target is the call page's directory and never the one above.
+        call_target="http://127.0.0.1:${LINE_PORT}/call/"
+        call_handler="$(tailscale serve status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    web = json.load(sys.stdin)["Services"]["svc:dograh"]["Web"]
+    print(web["dograh.fold-leaffish.ts.net:3010"]["Handlers"][sys.argv[1]]["Proxy"])
+except Exception:
+    pass
+' "${CALL_MOUNT}" || true)"
+        if [[ "${call_handler}" == "${call_target}" ]]; then
+            echo "    :3010${CALL_MOUNT} (present)"
+        else
+            echo "    :3010${CALL_MOUNT}: ${call_handler:+led to ${call_handler}; }creating"
+            if ! run tailscale serve --service=svc:dograh --https=3010 --set-path="${CALL_MOUNT}" "${call_target}"; then
+                echo "    :3010${CALL_MOUNT}: FAILED (see the serve entries above for why)"
                 SERVE_OK=false
             fi
         fi
@@ -617,11 +660,45 @@ fi
 
 if [[ "${LINE_STATE}" == "ready" ]]; then
     # The short address, the way a browser asks for it: it has to hand
-    # out the page that leads to a workflow.
-    if curl -s -m 10 "https://dograh.fold-leaffish.ts.net/" | grep -q 'fold-leaffish.ts.net:3010/workflow/'; then
-        echo "    https://dograh.fold-leaffish.ts.net/: leads to the voice agent"
+    # out the page that leads to the call page.
+    if curl -s -m 10 "https://dograh.fold-leaffish.ts.net/" | grep -qF "url=${CALL_URL}\""; then
+        echo "    https://dograh.fold-leaffish.ts.net/: leads to the call page"
     else
-        echo "    https://dograh.fold-leaffish.ts.net/: does not lead to the voice agent"
+        echo "    https://dograh.fold-leaffish.ts.net/: does not lead to ${CALL_URL};"
+        echo "    ./hermes-voice-provision.py writes the page that does"
+        STATUS=1
+    fi
+    # The call page, on the UI's own address: this repo's page, beside it
+    # the line.json the provisioning script wrote for its workflow, and
+    # the UI still behind the rest of that port. Whether Dograh still has
+    # a workflow of that number is not asked: this script holds no Dograh
+    # key, and the page says so itself when a call finds none.
+    if curl -s -m 10 "${CALL_URL}" | cmp -s - "${CALL_PAGE}"; then
+        echo "    ${CALL_URL}: hands out ${CALL_PAGE}"
+    else
+        echo "    ${CALL_URL}: does not hand out ${CALL_PAGE}"
+        STATUS=1
+    fi
+    line_workflow="$(curl -s -m 10 "${CALL_URL}line.json" | python3 -c '
+import json, sys
+try:
+    line = json.load(sys.stdin)
+    if type(line["workflow_id"]) is int and line["workflow_id"] > 0 and line["name"] == sys.argv[1]:
+        print(line["workflow_id"])
+except Exception:
+    pass
+' "$(sed -n 's/^WORKFLOW_NAME = "\(.*\)"$/\1/p' hermes-voice-provision.py)" || true)"
+    if [[ -n "${line_workflow}" ]]; then
+        echo "    ${CALL_URL}line.json: workflow ${line_workflow}, under the provisioning script's name"
+    else
+        echo "    ${CALL_URL}line.json: missing, or not what ./hermes-voice-provision.py writes"
+        STATUS=1
+    fi
+    ui_root="$(curl -s -m 10 -L -o /dev/null -w '%{http_code} %{url_effective}' "https://dograh.fold-leaffish.ts.net:3010/" 2>/dev/null || true)"
+    if [[ "${ui_root}" == "200 https://dograh.fold-leaffish.ts.net:3010/auth/login" ]]; then
+        echo "    https://dograh.fold-leaffish.ts.net:3010/: still the Dograh UI"
+    else
+        echo "    https://dograh.fold-leaffish.ts.net:3010/: expected the UI's login, got ${ui_root:-nothing}"
         STATUS=1
     fi
 fi

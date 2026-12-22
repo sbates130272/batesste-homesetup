@@ -323,9 +323,12 @@ small bridge (`hermes-voice-bridge.py`) that conversation is with
 Hermes: the agent on the call passes what was said to the bridge, the
 bridge asks Hermes' default agent, and the answer is read out. The
 voice line is at `https://dograh.fold-leaffish.ts.net/`, which sends
-the browser on to the voice agent's page in the Dograh UI. Phone
-calls placed by Hermes through the Hermes Talk plugin come after that,
-and need a carrier and a number.
+the browser on to a page with one button, Call Hermes. That page is
+made for a phone: the Dograh editor is wider than a phone's screen
+and has no address that opens onto a call. It places the call as
+whoever is signed in to Dograh in that browser, and shows Sign in when
+nobody is. Phone calls placed by Hermes through the Hermes Talk plugin
+come after that, and need a carrier and a number.
 
 A voice call reaches Hermes with the tools it has in chat, the shell
 and file edits included, and nobody there to approve anything, by
@@ -348,13 +351,26 @@ checking the path a browser actually takes. It installs the bridge as
 a user unit once the bridge has its token and Hermes has an API key;
 the Dograh side of the bridge (a credential, two tools and the
 workflow) is `hermes-voice-provision.py`, run by hand with a Dograh API
-key. That script also writes the one page behind the short address,
-which another small unit hands out. A browser that is not on the
-tailnet and reaches the stack through SSH forwards needs one more
-forward, `-L 3478:127.0.0.1:3478`, for a call's audio: a relay in the
-stack takes it over TCP there. Such a browser opens the agent's own
-page, `https://dograh.fold-leaffish.ts.net:3010/workflow/2`: the short
-address is on port 443, which those forwards do not carry. The two phone units are installed
+key. That script also writes the one page behind the short address
+and the small file that tells the call page which agent to call;
+`deploy.sh` installs the call page (`voice-line/call.html`), and
+another small unit hands all three out. The call page is served on the
+same port as the UI, at `/hermes-line/`, because only a page at that
+address can use the Dograh sign-in; it holds no secret. Signing in is
+not the only way to place a call: a Dograh API key of the same
+workspace does it too, and the provisioning script's key is in a file
+on the server. The page follows five interfaces of Dograh
+(`/api/auth/oss`, `/api/config/version`, the request that creates a
+run, `/turn/credentials` and the messages on the call's socket), so
+try a call from it after every Dograh upgrade. The agent's page in the editor,
+`https://dograh.fold-leaffish.ts.net:3010/workflow/2`, stays as the
+fallback. A browser that is not on the tailnet and reaches the stack
+through SSH forwards needs one more forward,
+`-L 3478:127.0.0.1:3478`, for a call's audio: a relay in the stack
+takes it over TCP there. Such a browser opens the call page by its own
+address, `https://dograh.fold-leaffish.ts.net:3010/hermes-line/`,
+through its forward of port 3010: the short address is on port 443,
+which those forwards do not carry. The two phone units are installed
 only once the plugin's secrets are entered and
 `hermes talk phone setup` has switched Phone mode on.
 

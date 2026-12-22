@@ -3,9 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Offline tests for the voice bridge and its provisioning, run by CI and by
-# hand. Nothing here reaches Hermes, Dograh or the network, and HOME is a
-# scratch directory, so no real secret is read.
+# Offline tests for the voice bridge, its provisioning and the call page,
+# run by CI and by hand. Nothing here reaches Hermes, Dograh or the
+# network, and HOME is a scratch directory, so no real secret is read.
 
 set -euo pipefail
 
@@ -100,6 +100,115 @@ PY
 cat "$T/payloads.out"
 grep -q '^FAIL\|Traceback' "$T/payloads.out" && FAILED=1
 [ -s "$T/payloads.out" ] || fail "provisioning payload assertions ran"
+
+echo "== the call page (voice-line/call.html)"
+# What can be said of the page without a browser or the stack: where it
+# loads from, what it reads, and that what the provisioning script writes
+# for it and what deploy.sh serves for it agree. The provisioning
+# script's writer runs for real, into the scratch HOME.
+HOME="$T" python3 -B - "$DOGRAH" "$T/page.js" <<'PY' > "$T/page.out" 2>&1 || true
+import importlib.util, json, pathlib, re, sys
+from html.parser import HTMLParser
+
+dograh, script_out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+source = (dograh / "voice-line" / "call.html").read_text(encoding="utf-8")
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.elements, self.text, self.open = [], {"script": [], "style": []}, None
+
+    def handle_starttag(self, tag, attrs):
+        self.elements.append((tag, dict(attrs)))
+        if tag in self.text:
+            self.open = tag
+            self.text[tag].append("")
+
+    def handle_endtag(self, tag):
+        if tag == self.open:
+            self.open = None
+
+    def handle_data(self, data):
+        if self.open:
+            self.text[self.open][-1] += data
+
+
+page = Page()
+page.feed(source)
+by_id = {a["id"]: (tag, a) for tag, a in page.elements if "id" in a}
+places = [value or "" for tag, a in page.elements for name, value in a.items()
+          if name in ("src", "href", "action", "formaction", "poster", "srcset", "data", "manifest")]
+script = "".join(page.text["script"])
+style = "".join(page.text["style"])
+script_out.write_text(script)
+
+spec = importlib.util.spec_from_file_location("provision", dograh / "hermes-voice-provision.py")
+provision = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(provision)
+provision.write_line(7, "some-agent")
+home = pathlib.Path.home() / ".local" / "share" / "batesste-dograh" / "voice-line"
+line = json.loads((home / "call" / "line.json").read_text())
+landing = (home / "index.html").read_text()
+
+deploy = (dograh / "deploy.sh").read_text()
+mount = re.search(r"^CALL_MOUNT=(\S+)$", deploy, re.M).group(1)
+logged = [l for l in script.splitlines() if "log(" in l and re.search(r"token|password|credential", l, re.I)]
+
+checks = {
+    "every src and href in the page is a path on its own origin":
+        bool(places) and all(p.startswith("/") and not p.startswith("//") for p in places),
+    "its one script and one style are inline, and it loads no other":
+        len(page.text["script"]) == 1 and len(page.text["style"]) == 1
+        and not any(tag in ("link", "iframe", "img", "object", "embed") for tag, _ in page.elements)
+        and not re.search(r"url\(|@import", style),
+    "the only outside address in it is the STUN server the Dograh UI uses too":
+        re.findall(r"""["'`](?:(?:https?|wss?|stun|turns?):|//)[^"'`]*""", source)
+        == ['"stun:stun.l.google.com:19302'] and "//" not in "".join(places),
+    "it fits a phone: a viewport, safe-area insets, light and dark":
+        any(tag == "meta" and a.get("name") == "viewport" and "width=device-width" in a.get("content", "")
+            and "viewport-fit=cover" in a.get("content", "") for tag, a in page.elements)
+        and "safe-area-inset-bottom" in style and "prefers-color-scheme: dark" in style,
+    "the far end plays in an autoplay, playsinline audio element":
+        by_id.get("far", ("", {}))[0] == "audio" and {"autoplay", "playsinline"} <= set(by_id["far"][1]),
+    "Call and Mute are real buttons, Sign in a link to the UI's login, the status line is aria-live":
+        all(by_id.get(i, ("", {}))[0] == "button" and by_id[i][1].get("type") == "button" for i in ("call", "mute"))
+        and by_id.get("signin", ("", {}))[1].get("href") == "/auth/login"
+        and by_id.get("status", ("", {}))[1].get("aria-live") == "polite",
+    "the page asks for line.json beside itself and reads the two things in it":
+        '"line.json"' in script and ".workflow_id" in script and "data.name" in script,
+    "the provisioning script writes line.json with those two, where deploy.sh puts the page":
+        line == {"workflow_id": 7, "name": "some-agent"}
+        and 'CALL_DIR="${HOME}/.local/share/batesste-dograh/voice-line/call"' in deploy,
+    "the short address forwards to the call page and no longer to the editor":
+        f'content="0; url={provision.CALL}"' in landing and "/workflow/" not in landing,
+    "deploy.sh serves the call directory, and only it, at the path that page forwards to":
+        provision.CALL == f"{provision.UI}{mount}/"
+        and '--set-path="${CALL_MOUNT}" "${call_target}"' in deploy
+        and 'call_target="http://127.0.0.1:${LINE_PORT}/call/"' in deploy,
+    "no log line of the page takes the token or the relay's credential":
+        "log(" in script and not logged,
+    "the script writes no HTML, stores nothing, and never reads a socket's address back":
+        not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|localStorage"
+                      r"|sessionStorage|indexedDB|document\.cookie|console\.|\.url\b", script),
+    "a tap that follows the one that started a call does not cancel it":
+        "Date.now() - call.at < 700" in script and "at: Date.now()" in script,
+    "it refuses to run inside another page":
+        "window.top !== window" in script,
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+PY
+cat "$T/page.out"
+grep -q '^FAIL\|Traceback' "$T/page.out" && FAILED=1
+[ -s "$T/page.out" ] || fail "call page assertions ran"
+if ! command -v node > /dev/null; then
+    echo "skip  the page's script parses (no node here to check it with)"
+elif node --check "$T/page.js" 2> "$T/node.out"; then
+    ok "the page's script parses (node --check)"
+else
+    fail "the page's script parses (node --check)"; sed 's/^/      /' "$T/node.out"
+fi
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "tests: OK"; else echo "tests: FAILED"; exit 1; fi

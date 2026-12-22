@@ -1,0 +1,685 @@
+<!doctype html>
+<!--
+Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+
+SPDX-License-Identifier: MIT
+
+The call page of the Hermes voice line: one button that places a browser
+call to the voice agent, for a phone, where Dograh's own editor is wider
+than the screen and has no address that opens onto a call.
+
+deploy.sh installs this file unchanged as
+~/.local/share/batesste-dograh/voice-line/call/index.html, and tailscale
+serve hands that directory out on the Dograh UI's own origin, at
+/hermes-line/. hermes-voice-provision.py writes line.json beside it,
+which says which workflow to call. The page holds no secret: it places
+the call as whoever is signed in to Dograh in this browser, and shows
+"Sign in" when nobody is.
+
+It follows four interfaces of Dograh (1.55.0 when this was written), in
+the order the UI's own tester uses them, and has to be tried again after
+a Dograh upgrade:
+
+  GET  /api/auth/oss                  the session token, from the UI's
+                                      cookie; 401 without one
+  POST <api>/api/v1/workflow/<id>/runs   a new run for each call
+  GET  <api>/api/v1/turn/credentials  the relay for a browser behind SSH
+                                      forwards
+  WS   <api>/api/v1/ws/signaling/<id>/<run>?token=<token>
+                                      offer, answer, ice-candidate, error,
+                                      call-ended
+
+<api> is what GET /api/config/version reports, and requests go straight
+to it as the UI's own do: the socket has to, and a first request there
+shows at once when that port cannot be reached. Hanging up is closing
+the socket; Dograh ends the call when it goes.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Hermes voice line</title>
+<style>
+:root {
+    color-scheme: light dark;
+    --bg: #f5f6f8; --fg: #14171a; --dim: #55606b; --plain: #e3e7ec;
+    --call: #17803d; --end: #c2362b; --focus: #0b57d0;
+}
+@media (prefers-color-scheme: dark) {
+    :root { --bg: #101214; --fg: #eef1f4; --dim: #a6b0ba; --plain: #272c32; --focus: #8ab4ff; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+    margin: 0;
+    min-height: 100vh;
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+             max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+    font: 1.125rem/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    overflow-wrap: anywhere;
+}
+main, footer { width: 100%; max-width: 28rem; margin: 0 auto; text-align: center; }
+main { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 1rem; }
+h1 { margin: 0; font-size: clamp(1.125rem, 5.5vw, 1.5rem); }
+p { margin: 0; }
+#status { min-height: 2.8em; }
+#timer { font-size: 3rem; line-height: 1.1; font-variant-numeric: tabular-nums; }
+button, .big {
+    font: inherit;
+    width: 100%;
+    border: 0;
+    border-radius: 1rem;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+#call, .big {
+    display: block;
+    min-height: 4.5rem;
+    padding: 1rem;
+    font-size: 1.5rem;
+    font-weight: 600;
+    line-height: 2.5rem;
+    color: #fff;
+    background: var(--call);
+    text-decoration: none;
+}
+body[data-state="mic"] #call, body[data-state="connecting"] #call,
+body[data-state="incall"] #call { background: var(--end); }
+#call:disabled { opacity: 0.55; cursor: default; }
+#mute { min-height: 3.5rem; color: var(--fg); background: var(--plain); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+footer { font-size: 1rem; }
+a { color: inherit; }
+details { margin-top: 0.5rem; text-align: left; }
+summary { padding: 0.75rem 0; text-align: center; color: var(--dim); cursor: pointer; }
+#log {
+    margin: 0;
+    max-height: 30vh;
+    overflow: auto;
+    padding: 0.5rem;
+    border-radius: 0.5rem;
+    font: 0.8125rem/1.35 ui-monospace, Menlo, Consolas, monospace;
+    white-space: pre-wrap;
+    background: var(--plain);
+}
+</style>
+</head>
+<body data-state="checking">
+<main>
+    <h1 id="title">Hermes voice line</h1>
+    <p id="status" role="status" aria-live="polite">Checking the sign-in.</p>
+    <p id="timer" role="timer" hidden>0:00</p>
+    <button id="call" type="button" disabled>Call Hermes</button>
+    <a id="signin" class="big" href="/auth/login" hidden>Sign in</a>
+    <button id="mute" type="button" hidden>Mute</button>
+    <noscript><p>This page needs JavaScript to place a call.</p></noscript>
+</main>
+<footer>
+    <a id="editor" href="/workflow">Open the agent in Dograh's editor</a>
+    <details>
+        <summary>Details</summary>
+        <pre id="log" tabindex="0" aria-label="What this page has done"></pre>
+    </details>
+</footer>
+<audio id="far" autoplay playsinline></audio>
+<script>
+(function () {
+    "use strict";
+
+    // The page acts with the visitor's Dograh login, so it does not run
+    // inside another site's page.
+    if (window.top !== window) {
+        document.body.textContent = "This page does not run inside another page.";
+        return;
+    }
+
+    const el = (id) => document.getElementById(id);
+    const title = el("title"), status = el("status"), timer = el("timer"), button = el("call"),
+        signin = el("signin"), mute = el("mute"), editor = el("editor"), far = el("far"),
+        logBox = el("log");
+
+    const LABEL = { checking: "Call Hermes", ready: "Call Hermes", mic: "Cancel", connecting: "Cancel",
+        incall: "End call", ended: "Call again", error: "Try again" };
+    const TEXT = {
+        checking: "Checking the sign-in.",
+        signedout: "You are signed out of Dograh. Sign in, then open this address again: " +
+            "Dograh's login lands on its own list of agents.",
+        ready: "Ready.",
+        mic: "Asking for the microphone.",
+        connecting: "Connecting.",
+    };
+    const SIGNED_OUT = {};
+
+    let line = null;    // {id, name}, from line.json
+    let config = null;  // {api, turn, relayOnly}, from /api/config/version
+    let call = null;    // the call being placed or in progress
+    let checked = false;
+    let state = "";
+    const lines = [];
+
+    // Nothing that holds the token is ever passed here: requests are logged
+    // by a label, the socket by its path, and an unexpected error by its
+    // name alone, because a browser's own message can quote the socket's
+    // address, token included.
+    function log(text) {
+        const last = lines[lines.length - 1];
+        if (last && last.text === text) {
+            last.count += 1;
+        } else {
+            lines.push({ at: new Date().toTimeString().slice(0, 8), text: text, count: 1 });
+            if (lines.length > 200) lines.shift();
+        }
+        logBox.textContent = lines.map((l) => l.at + " " + l.text + (l.count > 1 ? " (x" + l.count + ")" : ""))
+            .join("\n");
+        logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function said(c) {
+        if (c.weak) return "The connection dropped. Waiting for it to come back.";
+        if (c.held) return "The browser is holding the sound back. Tap anywhere to hear Hermes.";
+        if (c.paused) return "In call. The device has paused the microphone.";
+        return c.muted ? "In call. Your microphone is muted." : "In call.";
+    }
+
+    function show(next, text) {
+        const focused = document.activeElement === button || document.activeElement === signin;
+        state = next;
+        document.body.dataset.state = next;
+        status.textContent = text || (next === "incall" ? said(call) : TEXT[next]);
+        button.textContent = LABEL[next] || "";
+        button.hidden = next === "signedout";
+        button.disabled = next === "checking";
+        signin.hidden = next !== "signedout";
+        mute.hidden = timer.hidden = next !== "incall";
+        // Sign in takes the button's place, and the focus with it.
+        if (focused) (next === "signedout" ? signin : button).focus();
+        log("state: " + next);
+    }
+
+    function fault(text) {
+        const error = new Error(text);
+        error.plain = true;
+        return error;
+    }
+
+    function failed(error) {
+        if (error === SIGNED_OUT) return show("signedout");
+        if (!error.plain) log("unexpected: " + error.name);
+        show("error", error.plain ? error.message
+            : "The page hit something it did not expect (" + error.name + "). Reload it; if that " +
+              "does not help, use the editor.");
+    }
+
+    async function http(label, url, options) {
+        let response;
+        try {
+            response = await fetch(url, Object.assign({ cache: "no-store" }, options));
+        } catch (error) {
+            log(label + ": no answer");
+            throw fault("No answer from " + new URL(url, location.href).host + ". Check the connection " +
+                "to the server, then try again.");
+        }
+        log(label + ": HTTP " + response.status);
+        return response;
+    }
+
+    // A 200 says only that the browser holds a session cookie, not that the
+    // API still takes the token in it. The API's own 401 is what counts.
+    async function session() {
+        const response = await http("GET /api/auth/oss", "/api/auth/oss");
+        if (response.status === 401) return "";
+        if (!response.ok) {
+            throw fault("Dograh's sign-in check failed (HTTP " + response.status + "). Reload the page; " +
+                "if it stays that way, use the editor.");
+        }
+        const data = await response.json();
+        return typeof data.token === "string" ? data.token : "";
+    }
+
+    async function init() {
+        if (state === "checking") return;
+        show("checking");
+        try {
+            if (!line) {
+                // Beside this page, whether or not its address ends in a slash.
+                const here = location.pathname.replace(/index\.html$/, "").replace(/\/?$/, "/");
+                const response = await http("GET line.json", here + "line.json");
+                const data = response.ok ? await response.json().catch(() => ({})) : {};
+                if (!Number.isInteger(data.workflow_id) || data.workflow_id < 1) {
+                    throw fault("This page has not been told which agent to call. Run " +
+                        "hermes-voice-provision.py on the server, then reload.");
+                }
+                line = { id: data.workflow_id,
+                    name: typeof data.name === "string" && data.name ? data.name : "Hermes voice line" };
+                document.title = title.textContent = line.name;
+                editor.href = "/workflow/" + line.id;
+                log("agent: " + line.name + ", workflow " + line.id);
+            }
+            const response = await http("GET /api/config/version", "/api/config/version");
+            const version = response.ok ? await response.json().catch(() => ({})) : {};
+            if (!version.backend || version.backend.status !== "reachable") {
+                throw fault(response.ok
+                    ? "Dograh's API is not answering. Check that the stack is up on the server, then try again."
+                    : "Dograh's UI would not say where its API is (HTTP " + response.status + "). Try " +
+                      "again; if it stays that way, use the editor.");
+            }
+            config = { api: version.backendApiEndpoint || location.origin,
+                turn: Boolean(version.turnEnabled), relayOnly: Boolean(version.forceTurnRelay) };
+            log("Dograh ui " + version.ui + ", api " + version.api + ", calls go to " +
+                new URL(config.api).host + (config.turn ? ", relay offered" : ""));
+            show((await session()) ? "ready" : "signedout");
+            checked = true;
+        } catch (error) {
+            failed(error);
+        }
+    }
+
+    async function microphone() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw fault("This browser gives the page no microphone. Open the address in Safari or " +
+                "Chrome, over https.");
+        }
+        try {
+            return await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (error) {
+            log("microphone: " + error.name);
+            if (error.name === "NotAllowedError" || error.name === "SecurityError") {
+                throw fault("The microphone was refused. Allow it for this site in the browser's " +
+                    "settings, then try again.");
+            }
+            if (error.name === "NotFoundError") {
+                throw fault("No microphone was found. Connect one, then try again.");
+            }
+            throw fault("The microphone could not be opened (" + error.name + "). Close whatever else " +
+                "is using it, then try again.");
+        }
+    }
+
+    function bearer(token) {
+        return { "Authorization": "Bearer " + token };
+    }
+
+    async function createRun(token) {
+        const now = new Date(), two = (n) => String(n).padStart(2, "0");
+        const name = "phone-" + now.getFullYear() + two(now.getMonth() + 1) + two(now.getDate()) + "-" +
+            two(now.getHours()) + two(now.getMinutes()) + two(now.getSeconds());
+        const path = "/api/v1/workflow/" + line.id + "/runs";
+        const response = await http("POST " + path, config.api + path, { method: "POST",
+            headers: Object.assign({ "Content-Type": "application/json" }, bearer(token)),
+            body: JSON.stringify({ mode: "smallwebrtc", name: name }) });
+        if (response.status === 401) throw SIGNED_OUT;
+        if (response.status === 404) {
+            throw fault("Dograh has no agent number " + line.id + ". Run hermes-voice-provision.py on " +
+                "the server again, then reload.");
+        }
+        const data = response.ok ? await response.json() : {};
+        if (!Number.isInteger(data.id)) {
+            throw fault("Dograh would not start a call (HTTP " + response.status + "). Try again; if it " +
+                "stays that way, use the editor.");
+        }
+        log("run " + data.id + " (" + name + ")");
+        return data.id;
+    }
+
+    // As the UI's tester does: a public STUN server unless every call is
+    // forced through the relay, and the relay's address with a credential
+    // when Dograh offers one. A call can still go direct without it.
+    async function iceServers(token) {
+        const servers = config.relayOnly ? [] : [{ urls: ["stun:stun.l.google.com:19302"] }];
+        if (!config.turn) return servers;
+        try {
+            const response = await http("GET /api/v1/turn/credentials",
+                config.api + "/api/v1/turn/credentials", { headers: bearer(token) });
+            const data = response.ok ? await response.json() : {};
+            if (Array.isArray(data.uris) && data.uris.length) {
+                servers.push({ urls: data.uris, username: data.username, credential: data.password });
+            }
+        } catch (error) {
+            log("relay: none this call");
+        }
+        return servers;
+    }
+
+    function send(c, type, payload) {
+        if (c.ws && c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify({ type: type, payload: payload }));
+    }
+
+    function elapsed(c) {
+        const seconds = Math.floor((Date.now() - c.since) / 1000);
+        return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+    }
+
+    function after(c) {
+        return c.since ? " after " + elapsed(c) : "";
+    }
+
+    // Resolves to 0 once the socket is open, or to the close code if it
+    // never opened.
+    function openSocket(c, token) {
+        const path = "/api/v1/ws/signaling/" + line.id + "/" + c.run;
+        return new Promise((resolve) => {
+            const ws = c.ws = new WebSocket(config.api.replace(/^http/, "ws") + path +
+                "?token=" + encodeURIComponent(token));
+            let open = false;
+            log("socket: opening " + path);
+            ws.onopen = () => {
+                open = true;
+                log("socket: open");
+                resolve(0);
+            };
+            ws.onerror = () => log("socket: error");
+            ws.onclose = (event) => {
+                log("socket: closed, code " + event.code + (event.reason ? ", " + event.reason : ""));
+                if (!open) return resolve(event.code || 1006);
+                if (event.code === 1008) return finish(c, "signedout");
+                // Dograh's own words when it has ended the call.
+                if (event.reason === "call ended") {
+                    return finish(c, "ended", "The call ended at the other end" + after(c) + ".");
+                }
+                finish(c, c.since ? "ended" : "error", c.since
+                    ? "The connection to Dograh was lost" + after(c) + "."
+                    : "Dograh closed the connection before the call began (code " + event.code +
+                      "). Try again; if it stays that way, use the editor.");
+            };
+            ws.onmessage = (event) => heard(c, event.data);
+        });
+    }
+
+    async function heard(c, data) {
+        let message;
+        try {
+            message = JSON.parse(data);
+        } catch (error) {
+            return;
+        }
+        const payload = message.payload || {};
+        // Dograh also reports the call's progress here (rtf-...), many times a
+        // minute. The first of each kind says that it heard or spoke; the rest
+        // would push the start of the call out of the log.
+        if (!/^rtf-/.test(message.type)) {
+            log("socket: " + message.type);
+        } else if (!c.told[message.type]) {
+            c.told[message.type] = true;
+            log("socket: first " + message.type);
+        }
+        if (call !== c || !c.pc) return;
+        try {
+            if (message.type === "answer") {
+                await c.pc.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+            } else if (message.type === "ice-candidate" && payload.candidate) {
+                await c.pc.addIceCandidate({ candidate: payload.candidate.candidate,
+                    sdpMid: payload.candidate.sdpMid, sdpMLineIndex: payload.candidate.sdpMLineIndex });
+            } else if (message.type === "error") {
+                log("Dograh: " + (payload.error_type || "error"));
+                finish(c, "error", "Dograh refused the call: " +
+                    String(payload.message || "no reason given").replace(/[.!?]*$/, ".") +
+                    " Try again, or use the editor.");
+            } else if (message.type === "call-ended") {
+                log("Dograh: call ended, " + (payload.reason || "no reason given"));
+                finish(c, "ended", "The call ended at the other end" + after(c) + ".");
+            }
+        } catch (error) {
+            log("socket: " + message.type + " not applied (" + error.name + ")");
+        }
+    }
+
+    function play() {
+        const playing = far.play();
+        if (!playing) return;
+        playing.catch((error) => {
+            const c = call;
+            if (error.name !== "NotAllowedError" || !c) return;
+            log("sound: held back by the browser");
+            c.held = true;
+            if (state === "incall") status.textContent = said(c);
+            document.addEventListener("click", () => {
+                if (call !== c) return;
+                c.held = false;
+                if (state === "incall") status.textContent = said(c);
+                play();
+            }, { once: true });
+        });
+    }
+
+    async function wake(c) {
+        if (!("wakeLock" in navigator) || c.lock) return;
+        try {
+            const lock = await navigator.wakeLock.request("screen");
+            if (call !== c) return lock.release();
+            c.lock = lock;
+            lock.addEventListener("release", () => {
+                if (c.lock === lock) c.lock = null;
+            });
+            log("screen: kept awake");
+        } catch (error) {
+            log("screen: not kept awake (" + error.name + ")");
+        }
+    }
+
+    async function path(c) {
+        try {
+            const stats = await c.pc.getStats();
+            let pair = null;
+            stats.forEach((s) => {
+                if (s.type === "transport" && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId);
+            });
+            const local = pair && stats.get(pair.localCandidateId), remote = pair && stats.get(pair.remoteCandidateId);
+            if (local && remote) {
+                log("sound path: " + local.candidateType + " to " + remote.candidateType + ", " + local.protocol);
+            }
+        } catch (error) {
+            // Only a line in the log; the call does not depend on it.
+        }
+    }
+
+    function peer(c) {
+        const pc = c.pc;
+        if (call !== c || !pc) return;
+        log("peer: " + pc.connectionState + ", ice: " + pc.iceConnectionState);
+        if (pc.connectionState === "connected" || pc.iceConnectionState === "connected" ||
+                pc.iceConnectionState === "completed") {
+            clearTimeout(c.watchdog);
+            clearTimeout(c.grace);
+            c.grace = 0;
+            c.weak = false;
+            if (!c.since) {
+                c.since = Date.now();
+                c.ticker = setInterval(() => { timer.textContent = elapsed(c); }, 500);
+                timer.textContent = "0:00";
+                mute.textContent = "Mute";
+                wake(c);
+                path(c);
+                show("incall");
+            } else {
+                status.textContent = said(c);
+            }
+        } else if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
+            finish(c, c.since ? "ended" : "error", c.since
+                ? "The connection was lost" + after(c) + "."
+                : "The call's sound could not get through. On a phone, check that Tailscale is on; " +
+                  "from behind SSH forwards, that port 3478 is forwarded. Then try again.");
+        } else if (c.since && !c.grace && (pc.connectionState === "disconnected" ||
+                pc.iceConnectionState === "disconnected")) {
+            // The UI's tester hangs up here. A phone that changes network keeps
+            // its tailnet address and comes back, so this waits ten seconds.
+            c.weak = true;
+            status.textContent = said(c);
+            c.grace = setTimeout(() => {
+                finish(c, "ended", "The connection was lost" + after(c) + ".");
+            }, 10000);
+        }
+    }
+
+    async function negotiate(c, servers) {
+        const settings = { iceServers: servers };
+        if (config.relayOnly) settings.iceTransportPolicy = "relay";
+        const pc = c.pc = new RTCPeerConnection(settings);
+        pc.onicecandidate = (event) => {
+            const found = event.candidate;
+            if (found && found.candidate) {
+                const parts = found.candidate.split(" ");
+                log("ice: local " + parts[7] + " " + String(parts[2]).toLowerCase());
+            }
+            send(c, "ice-candidate", { candidate: found ? { candidate: found.candidate,
+                sdpMid: found.sdpMid, sdpMLineIndex: found.sdpMLineIndex } : null, pc_id: c.id });
+        };
+        pc.onconnectionstatechange = pc.oniceconnectionstatechange = () => peer(c);
+        pc.ontrack = (event) => {
+            if (event.track.kind !== "audio") return;
+            far.srcObject = event.streams[0];
+            play();
+        };
+        c.stream.getTracks().forEach((track) => pc.addTrack(track, c.stream));
+        await pc.setLocalDescription(await pc.createOffer());
+        if (call !== c) return;
+        send(c, "offer", { sdp: pc.localDescription.sdp, type: "offer", pc_id: c.id,
+            workflow_id: line.id, workflow_run_id: c.run, call_context_vars: {} });
+        log("offer sent");
+        c.watchdog = setTimeout(() => {
+            finish(c, "error", "The call did not connect within 30 seconds. On a phone, check that " +
+                "Tailscale is on; from behind SSH forwards, that port 3478 is forwarded. Then try again.");
+        }, 30000);
+    }
+
+    // Hanging up, as the UI's tester does it: close the socket, which is
+    // what tells Dograh, stop the microphone, then close the peer
+    // connection, half a second later unless the page is going away.
+    function release(c, atOnce) {
+        clearInterval(c.ticker);
+        clearTimeout(c.watchdog);
+        clearTimeout(c.grace);
+        if (c.lock) c.lock.release().catch(() => {});
+        c.lock = null;
+        const ws = c.ws, pc = c.pc;
+        c.ws = c.pc = null;
+        if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) ws.close();
+        if (c.stream) c.stream.getTracks().forEach((track) => track.stop());
+        c.stream = null;
+        far.srcObject = null;
+        if (!pc) return;
+        pc.getTransceivers().forEach((transceiver) => {
+            try {
+                transceiver.stop();
+            } catch (error) {
+                // Already stopped.
+            }
+        });
+        const close = () => {
+            if (pc.signalingState !== "closed") pc.close();
+        };
+        if (atOnce) close(); else setTimeout(close, 500);
+    }
+
+    function finish(c, next, text, atOnce) {
+        if (call !== c) return;
+        call = null;
+        release(c, atOnce);
+        show(next, text);
+    }
+
+    // Straight from the tap: the microphone is asked for before anything
+    // else is awaited, which is what Safari on a phone wants.
+    async function start() {
+        if (call) return;
+        const c = call = { id: "PC-" + Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            (b) => b.toString(16).padStart(2, "0")).join(""), run: 0, ws: null, pc: null, stream: null,
+            lock: null, at: Date.now(), since: 0, ticker: 0, watchdog: 0, grace: 0, muted: false,
+            paused: false, weak: false, held: false, told: {} };
+        try {
+            show("mic");
+            const stream = await microphone();
+            if (call !== c) return stream.getTracks().forEach((track) => track.stop());
+            c.stream = stream;
+            const track = stream.getAudioTracks()[0];
+            track.onmute = track.onunmute = () => {
+                c.paused = track.muted;
+                log("microphone: " + (track.muted ? "paused by the device" : "back"));
+                if (call === c && state === "incall") status.textContent = said(c);
+            };
+            track.onended = () => {
+                log("microphone: ended");
+                finish(c, c.since ? "ended" : "error", "The microphone stopped" + after(c) +
+                    ". Try the call again.");
+            };
+            show("connecting");
+            const token = await session();
+            if (call !== c) return;
+            if (!token) throw SIGNED_OUT;
+            c.run = await createRun(token);
+            if (call !== c) return;
+            const servers = await iceServers(token);
+            if (call !== c) return;
+            const refused = await openSocket(c, token);
+            if (call !== c) return;
+            if (refused) {
+                // Dograh turns a bad token away before the socket opens, and a
+                // browser is told only that it did not open (code 1006). Asking
+                // the API once more with the same token says which it was.
+                if (refused === 1008 || (await http("GET /api/v1/turn/credentials",
+                        config.api + "/api/v1/turn/credentials", { headers: bearer(token) })).status === 401) {
+                    throw SIGNED_OUT;
+                }
+                throw fault("The call's connection to " + new URL(config.api).host + " did not open. " +
+                    "Check the connection to the server, then try again.");
+            }
+            await negotiate(c, servers);
+        } catch (error) {
+            if (call !== c) return;
+            call = null;
+            release(c, true);
+            failed(error);
+        }
+    }
+
+    button.addEventListener("click", () => {
+        // The tap that starts a call turns this button into Cancel: the
+        // second tap of a double tap must not land on that.
+        if (call && !call.since && Date.now() - call.at < 700) return;
+        if (call) {
+            finish(call, "ended", call.since ? "You ended the call" + after(call) + "." : "Call cancelled.");
+        } else if (checked) {
+            start();
+        } else {
+            init();
+        }
+    });
+
+    mute.addEventListener("click", () => {
+        if (!call || !call.stream) return;
+        call.muted = !call.muted;
+        call.stream.getAudioTracks().forEach((track) => { track.enabled = !call.muted; });
+        mute.textContent = call.muted ? "Unmute" : "Mute";
+        status.textContent = said(call);
+        log("microphone: " + (call.muted ? "muted" : "live"));
+    });
+
+    document.addEventListener("visibilitychange", () => {
+        log("page: " + document.visibilityState);
+        if (document.visibilityState !== "visible") return;
+        if (call && call.since) {
+            // A hidden page loses its wake lock, and a phone may have paused the sound.
+            wake(call);
+            play();
+        } else if (state === "signedout") {
+            init();
+        }
+    });
+    window.addEventListener("pageshow", (event) => {
+        if (event.persisted && state === "signedout") init();
+    });
+    window.addEventListener("pagehide", () => {
+        if (call) finish(call, "ended", "The call ended when the page was left.", true);
+    });
+
+    init();
+}());
+</script>
+</body>
+</html>

@@ -27,6 +27,13 @@
 #                                          browser call appends ?token=<jwt>)
 #   6. Same WS upgrade directly on 127.0.0.1:8000 (comparison: isolates
 #      serve problems from app problems)
+#   7. Voice line's call page, once deploy.sh has installed it (skipped
+#      until then):
+#        :3010/hermes-line/          -> the installed page, byte for byte
+#        :3010/hermes-line/line.json -> names a workflow
+#        :3010/                      -> still the UI's login (the path
+#                                       handler did not take the port over)
+#        :443/ (the short address)   -> forwards to the call page
 #
 # TLS is verified strictly (ts.net certs are Let's Encrypt); no -k.
 # Exit code: 0 if all checks pass, 1 otherwise.
@@ -41,6 +48,12 @@ UI="https://${TS_HOST}:3010"
 API="https://${TS_HOST}:8000"
 MINIO="https://${TS_HOST}:19000"
 API_LOCAL="http://127.0.0.1:8000"
+# The voice line: the short address, the call page it forwards to (a path
+# on the UI's port, so that the page can use the Dograh login), and where
+# deploy.sh installs that page.
+SHORT="https://${TS_HOST}"
+CALL="${UI}/hermes-line/"
+CALL_FILE="${HOME}/.local/share/batesste-dograh/voice-line/call/index.html"
 
 FAILURES=0
 pass() { printf 'PASS  %s\n' "$1"; }
@@ -124,6 +137,39 @@ if printf '%s' "$status" | grep -q ' 101 ' \
   pass "WS upgrade direct on 127.0.0.1:8000: 101 + accept + close frame (app-side WS healthy)"
 else
   fail "WS upgrade direct on 127.0.0.1:8000: status='${status:-<none>}' (expected 101)"
+fi
+
+# --- 7. The voice line's call page, on the UI's origin -------------------------
+# serve hands ${UI}/hermes-line to the loopback file server's call/ directory
+# (mount stripped) and everything else on that port to the UI. Whatever is
+# served under that path runs as the UI's origin, so it must be exactly the
+# installed page.
+if [ -f "$CALL_FILE" ]; then
+  if curl -s --max-time 15 "$CALL" 2>/dev/null | cmp -s - "$CALL_FILE"; then
+    pass "Call page: ${CALL} -> the installed page, byte for byte"
+  else
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$CALL" 2>/dev/null)
+    fail "Call page: ${CALL} is not the installed page (HTTP '$code'; is /hermes-line a handler on svc:dograh :3010?)"
+  fi
+  line=$(curl -s --max-time 15 "${CALL}line.json" 2>/dev/null)
+  if printf '%s' "$line" | grep -Eq '"workflow_id"[[:space:]]*:[[:space:]]*[1-9][0-9]*[,}]'; then
+    pass "Call page line.json: $(printf '%s' "$line" | grep -Eo '"workflow_id"[[:space:]]*:[[:space:]]*[0-9]+')"
+  else
+    fail "Call page line.json: no workflow_id at ${CALL}line.json (hermes-voice-provision.py writes it): ${line:0:120}"
+  fi
+  landed=$(curl -s -o /dev/null -w '%{http_code} %{url_effective}' --max-time 15 -L "${UI}/" 2>/dev/null)
+  if [ "$landed" = "200 ${UI}/auth/login" ]; then
+    pass "UI beside the call page: ${UI}/ -> still the UI's login"
+  else
+    fail "UI beside the call page: ${UI}/ ended at '$landed' (expected 200 ${UI}/auth/login)"
+  fi
+  if curl -s --max-time 15 "${SHORT}/" 2>/dev/null | grep -qF "url=${CALL}\""; then
+    pass "Short address: ${SHORT}/ -> forwards to ${CALL}"
+  else
+    fail "Short address: ${SHORT}/ does not forward to ${CALL} (hermes-voice-provision.py writes the page that does)"
+  fi
+else
+  echo "SKIP  Call page: not installed yet (${CALL_FILE}); deploy.sh installs it"
 fi
 
 echo "=========================================================================="

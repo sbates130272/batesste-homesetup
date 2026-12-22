@@ -20,9 +20,12 @@ and prints neither: BRIDGE_TOKEN (hermes-voice-bridge.py --init-secrets
 writes it) and DOGRAH_API_KEY (create one in the Dograh UI under API keys
 and add the line DOGRAH_API_KEY=... by hand).
 
-It also writes the one-line page behind the short address,
-https://dograh.fold-leaffish.ts.net/, which sends a browser on to the
-workflow's own page (deploy.sh has tailscale serve hand it out).
+It also writes two small files for the short address,
+https://dograh.fold-leaffish.ts.net/: the one-line page behind it, which
+sends a browser on to the call page (voice-line/call.html, one button
+that places the call), and line.json beside that page, which tells it
+which workflow to call. deploy.sh installs the call page and has
+tailscale serve hand all three out.
 
 Everything is found again by name, so a second run updates what the first
 made and does not make another. The tool names are this script's own: the
@@ -57,11 +60,15 @@ BRIDGE = "http://172.17.0.1:8790"
 UI = "https://dograh.fold-leaffish.ts.net:3010"
 # The short address: the stack's own tailnet name with no port and no
 # path. deploy.sh has tailscale serve hand out the page written here,
-# which sends the browser on to the workflow's own page. Dograh's page for
-# a workflow is always /workflow/<number>; this is how that number stays
-# out of what the owner types.
+# which sends the browser on to the call page. That page is on the UI's
+# own address, where it can use the Dograh login, and reads the workflow's
+# number from the line.json written beside it: Dograh knows a workflow
+# only as /workflow/<number>, and this is how that number stays out of
+# what the owner types.
 SHORT = "https://dograh.fold-leaffish.ts.net/"
+CALL = UI + "/hermes-line/"
 LANDING = Path.home() / ".local" / "share" / "batesste-dograh" / "voice-line" / "index.html"
+LINE = LANDING.parent / "call" / "line.json"
 WORKFLOW_NAME = "snoc-hermes-voice-agent"
 CREDENTIAL_NAME = "hermes-voice-bridge"
 # Under the 180 s Dograh allows a tool call, over the bridge's own 150 s wait.
@@ -262,6 +269,19 @@ def rows(value, *names):
     return []
 
 
+def write_line(workflow_id, name):
+    """What this script owns behind the short address: line.json, which
+    the call page reads to know which workflow to call, and the page
+    that sends a browser on to the call page. line.json first, so the
+    call page never opens without it."""
+    LINE.parent.mkdir(parents=True, exist_ok=True)
+    LINE.write_text(json.dumps({"workflow_id": workflow_id, "name": name}) + "\n")
+    LANDING.write_text(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Hermes voice line</title>\n"
+        f"<meta http-equiv=\"refresh\" content=\"0; url={CALL}\">\n"
+        f"<p>Opening the <a href=\"{CALL}\">Hermes voice line</a>.</p>\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -380,16 +400,16 @@ def main():
     if args.name == WORKFLOW_NAME:
         # Only the voice line itself owns the short address; a trial
         # workflow under another name does not take it over.
-        LANDING.parent.mkdir(parents=True, exist_ok=True)
-        LANDING.write_text(
-            "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Hermes voice line</title>\n"
-            f"<meta http-equiv=\"refresh\" content=\"0; url={page}\">\n"
-            f"<p>Opening the <a href=\"{page}\">Hermes voice line</a>.</p>\n")
-        print(f"short address: {LANDING} now sends {SHORT} to {page}")
-        served = subprocess.run(["systemctl", "--user", "is-active", "--quiet",
-                                 "batesste-dograh-voice-line.service"], check=False).returncode == 0
+        write_line(workflow_id, args.name)
+        print(f"short address: {LANDING} now sends {SHORT} to {CALL}")
+        print(f"call page: {LINE} tells it to call workflow {workflow_id}")
+        served = (LINE.with_name("index.html").is_file()
+                  and subprocess.run(["systemctl", "--user", "is-active", "--quiet",
+                                      "batesste-dograh-voice-line.service"],
+                                     check=False).returncode == 0)
         if not served:
-            print("    nothing hands that page out yet: run ./deploy.sh once more")
+            print("    the call page is not installed, or nothing hands it out yet: "
+                  "run ./deploy.sh once more")
 
     if args.test_tools:
         # Dograh's own "test this tool" route: it builds the request the
@@ -415,8 +435,10 @@ def main():
                   f"state {data.get('state')!r}, say {data.get('say')!r}"
                   + (f", error {result.get('error')!r}" if result.get("error") else ""))
 
-    print(f"open {SHORT if args.name == WORKFLOW_NAME and served else page} "
-          f"and start a web call")
+    if served:
+        print(f"open {SHORT} and press Call Hermes")
+    else:
+        print(f"open {page} and start a web call")
     return 0
 
 
