@@ -105,6 +105,11 @@ checks = {
     "the prompt names both tools and every state the bridge returns":
         all(word in node["prompt"] for word in
             ("hermes_voice_ask", "hermes_voice_result", "answered", "failed", "pending", "busy", "echo")),
+    "a thank-you with a question in it goes to Hermes, a bare one gets a sentence, and silence is ruled out":
+        "nothing but hello, thanks or goodbye" in node["prompt"]
+        and "comes with a thank-you or a greeting still goes to the tool" in node["prompt"]
+        and "Never stay silent after the caller has spoken" in node["prompt"]
+        and "other than hello, thanks or goodbye" not in node["prompt"],
     "it has the model collect the answer after pending and after busy, and not after an echo":
         bool(re.search(r"If state is pending,[^.]*hermes_voice_result", node["prompt"])
              and re.search(r"If state is busy,[^.]*if there is any[^.]*hermes_voice_result", node["prompt"])
