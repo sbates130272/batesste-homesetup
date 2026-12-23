@@ -342,7 +342,11 @@ echo "    UI on ${UI_HOST}:${UI_PORT}: ok"
 # deployment as broken.
 if ! $SKIP_SERVE; then
     ts_ip="$(tailscale ip -4)"
-    if ! ss -tln | grep -q "${ts_ip}:${TS_PORT}"; then
+    # ss prints a tailscaled listener as 100.x.y.z%tailscale0:PORT, with the
+    # interface name before the port.  Read ss into a variable first: a pipe
+    # into grep -q can end in SIGPIPE and, under pipefail, report no match.
+    ts_listeners="$(ss -tln)"
+    if ! grep -Eq "${ts_ip//./\\.}(%[^:]*)?:${TS_PORT}( |$)" <<<"${ts_listeners}"; then
         echo "Error: nothing is listening on ${ts_ip}:${TS_PORT}." >&2
         echo "       tailscale serve accepted the config but did not bind." >&2
         echo "       Check: sudo tailscale serve status" >&2
