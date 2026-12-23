@@ -19,7 +19,7 @@ of decisions that would otherwise be lost on the next update:
 | [`approvals.yaml`](./approvals.yaml) | The whole permanent approval allowlist |
 | [`voice.yaml`](./voice.yaml) | Which STT and TTS providers, and why not the obvious one |
 | [`apply-model-config.py`](./apply-model-config.py) | Merges those into `~/.hermes/config.yaml` and any profiles |
-| [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env` |
+| [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env`, and keeps the profiles' copies and the Firefly token file in step |
 | [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
 | [`gateway.yaml`](./gateway.yaml) | The Webapp listener and the WhatsApp bridge port |
 | [`sessions.yaml`](./sessions.yaml) | That Hermes does not delete old sessions by age |
@@ -1039,6 +1039,23 @@ for the `github` MCP server. `HOMEASSISTANT_TOKEN` and
 have them, and reported as hand-placed when they do not. The units
 deliberately do **not** get `EnvironmentFile=-%h/.secrets.env`: that
 file holds seventeen credentials, and Hermes has a local shell tool.
+
+`~/.hermes/.env` is not the only copy on the box, and the others follow
+the dotfiles too:
+
+- **Each profile agent's own file**, `~/.hermes/profiles/<name>/.env`.
+  `hermes profile create` copies the default agent's file into it, and
+  a profile reads only that copy. It gets the new value of every
+  variable above that it already carries, and no variable it does not
+  have.
+- **`~/.hermes/secrets/firefly-api-token.txt`**, which the finance
+  reports, the SimpleFIN scripts and the agents read. It is rewritten
+  when it is there and holds another token; none is made where there
+  was none.
+
+Until 2026-12-23 neither was touched. The move of Firefly III to bare
+metal on 2026-12-20 made new signing keys, which ended every token
+issued before it, and the new token had to reach four files by hand.
 
 It writes only when something differs, says which variables by name,
 and keeps its last five backups in `~/.hermes/backups/config/`. It used

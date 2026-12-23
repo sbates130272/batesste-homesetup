@@ -1452,6 +1452,87 @@ fi
 sbackups=$(find "$T/backups/config" -name 'env.deploy.*' | wc -l)
 [ "$sbackups" -eq 1 ] && ok "one backup for one change" || fail "one backup for one change (found $sbackups)"
 
+# A home with profile agents and a Firefly token file. Every copy of a
+# credential on the box follows the dotfiles, not only the default
+# agent's.
+SH="$T/sync-home"
+mkdir -p "$SH/profiles/one" "$SH/profiles/two" "$SH/profiles/bare" "$SH/secrets"
+cp "$HERE/agent-env.fixture" "$SH/agent"
+printf 'LEMONADE_API_KEY=old-profile-value\nGITHUB_PERSONAL_ACCESS_TOKEN=old-github-value\nONLY_HERE=1' \
+    > "$SH/profiles/one/agent"
+printf 'KEEP_ME=1\n' > "$SH/profiles/two/agent"
+printf 'old-firefly-value\n' > "$SH/secrets/firefly-api-token.txt"
+chmod 644 "$SH/profiles/one/agent" "$SH/secrets/firefly-api-token.txt"
+cp "$HERE/dotfiles.fixture" "$T/dotfiles-firefly"
+printf 'FIREFLY_API_TOKEN=fixture-firefly-value\n' >> "$T/dotfiles-firefly"
+sync_home() {  # sync_home <dotfiles> [option...]
+    local dotfiles="$1"
+    shift
+    SECRETS_ENV="$dotfiles" HERMES_ENV="$SH/agent" \
+    LEMONADE_URL=http://127.0.0.1:9 GITHUB_API=http://127.0.0.1:9 \
+        "$HERMES/sync-secrets.sh" "$@" 2>&1
+}
+contents() { (cd "$SH" && find . -type f -exec sha256sum {} + | sort -k2); }
+
+contents > "$T/sh.before"
+sync_home "$T/dotfiles-firefly" --dry-run > "$T/shdry.out"
+contents | cmp -s - "$T/sh.before" \
+    && ok "a dry run writes to no profile and not to the token file" \
+    || fail "a dry run writes to no profile and not to the token file"
+expect "... and names the variables a profile's copy would get" \
+    'would update in .*/profiles/one/agent: .*LEMONADE_API_KEY' "$T/shdry.out"
+expect "... and the token file"              'would update: .*/secrets/firefly-api-token.txt' "$T/shdry.out"
+
+sync_home "$T/dotfiles-firefly" > "$T/sh.out"
+expect "a profile's copy gets the new value of a variable it carries" \
+    '^LEMONADE_API_KEY=fixture-lemonade-value$' "$SH/profiles/one/agent"
+expect "... under the name Hermes reads"     '^GITHUB_PERSONAL_ACCESS_TOKEN=fixture-github-value$' "$SH/profiles/one/agent"
+expect "... and keeps what is its own, on a line of its own" '^ONLY_HERE=1$' "$SH/profiles/one/agent"
+if grep -qE 'HOMEASSISTANT_TOKEN|FIREFLY_API_TOKEN|API_SERVER_HOST|VOICE_TOOLS|NO_PROXY' "$SH/profiles/one/agent" \
+        || [ "$(cat "$SH/profiles/two/agent")" != "KEEP_ME=1" ]; then
+    fail "a profile is given no variable it does not have"
+else
+    ok "a profile is given no variable it does not have"
+fi
+[ -z "$(find "$SH/profiles/bare" -type f)" ] \
+    && ok "a profile directory with no file of its own gets none" \
+    || fail "a profile directory with no file of its own gets none"
+[ "$(cat "$SH/secrets/firefly-api-token.txt")" = "fixture-firefly-value" ] \
+    && ok "the Firefly token file follows the dotfiles" || fail "the Firefly token file follows the dotfiles"
+[ "$(stat -c %a "$SH/profiles/one/agent")" = 600 ] && [ "$(stat -c %a "$SH/secrets/firefly-api-token.txt")" = 600 ] \
+    && ok "what was written is private" || fail "what was written is private"
+pbackups=$(find "$SH/profiles/one/backups/config" -name 'env.deploy.*' 2>/dev/null | wc -l || true)
+[ "$pbackups" -eq 1 ] && [ ! -e "$SH/profiles/two/backups" ] \
+    && ok "a changed profile keeps one backup of its own, an unchanged one none" \
+    || fail "a changed profile keeps one backup of its own, an unchanged one none (found $pbackups)"
+if grep -qE 'fixture-[a-z]+-value|old-[a-z]+-value' "$T/shdry.out" "$T/sh.out"; then
+    fail "no value of any copy is printed"
+else
+    ok "no value of any copy is printed"
+fi
+sync_home "$T/dotfiles-firefly" > "$T/shagain.out"
+if [ "$(grep -c 'already matches' "$T/shagain.out")" -eq 4 ] && ! grep -q 'updated' "$T/shagain.out"; then
+    ok "a second run changes nothing anywhere"
+else
+    fail "a second run changes nothing anywhere"; sed 's/^/        /' "$T/shagain.out"
+fi
+# The dotfiles of the first tests have no Firefly token: the file on the
+# box is then the only copy and is left as it is.
+printf 'hand-placed\n' > "$SH/secrets/firefly-api-token.txt"
+sync_home "$T/dotfiles" > "$T/shnone.out"
+[ "$(cat "$SH/secrets/firefly-api-token.txt")" = "hand-placed" ] \
+    && ok "a token the dotfiles do not have is left alone in its file" \
+    || fail "a token the dotfiles do not have is left alone in its file"
+rm "$SH/secrets/firefly-api-token.txt"
+sync_home "$T/dotfiles-firefly" > "$T/shmade.out"
+[ ! -e "$SH/secrets/firefly-api-token.txt" ] \
+    && ok "no token file is made where there was none" || fail "no token file is made where there was none"
+# A file whose last line has no newline: a variable added to it starts a
+# line of its own.
+printf 'KEEP_ME=1' > "$SH/agent"
+sync_home "$T/dotfiles" > /dev/null
+expect "a variable added after an unfinished last line does not join it" '^KEEP_ME=1$' "$SH/agent"
+
 echo "== check-env.sh"
 if HERMES_ENV="$T/agent" "$HERMES/check-env.sh" > "$T/env.out" 2>&1; then
     fail "missing required variable fails the check"
