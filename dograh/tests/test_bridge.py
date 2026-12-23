@@ -20,6 +20,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import socket
 import struct
 import subprocess
@@ -35,6 +36,12 @@ HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "hermes-voice-bridge.py"
 SCRATCH = pathlib.Path(tempfile.mkdtemp(prefix="voice-bridge-test."))
 os.environ["HOME"] = str(SCRATCH)
+# A clock eleven hours behind UTC, wherever this runs: a session's title
+# is in the host's time, and on a host that keeps UTC that would not show.
+# Session ids carry the date, so this clock's midnight is where a run can
+# straddle two days: 11:00 UTC is outside most people's working day.
+os.environ["TZ"] = "TEST+11"
+time.tzset()
 
 spec = importlib.util.spec_from_file_location("bridge", SCRIPT)
 b = importlib.util.module_from_spec(spec)
@@ -180,6 +187,17 @@ check("the key line is read in the forms a .env takes, and only that line", got 
 check("a missing file has no key", b.read_hermes_key(SCRATCH / "nowhere") == "")
 check("this host's own addresses are told from others",
       b.is_this_host("127.0.0.1") and not b.is_this_host("192.0.2.7") and not b.is_this_host("0.0.0.0"))
+early, tested = b.Call("7"), b.Call("tool-test-" + "x" * 54)
+early.first_seen = time.mktime((2026, 3, 5, 9, 4, 7, 0, 0, -1))
+tested.first_seen = time.mktime((2026, 12, 22, 11, 5, 3, 0, 0, -1))
+check("a session's title says what it is and when, in this host's time, with no zero before the day",
+      [b.title_of(call) for call in (early, tested)]
+      == ["Voice call, Mar 5 09:04:07", "Voice line test, Dec 22 11:05:03"],
+      [b.title_of(call) for call in (early, tested)])
+check("a test is known by the call id it made up, and a call from Dograh is not one",
+      [bool(b.TEST_RUN_RE.match(run)) for run in (
+          "smoke-1797958743", "tool-test-1797964026", "smoke-1797958743-busy", "tool-test", "smoke",
+          "19", "smoker-1", "7-smoke-1", "tool-tested")] == [True] * 5 + [False] * 4)
 
 
 # --------------------------------------------------- a stand-in for Hermes
@@ -187,11 +205,17 @@ class FakeHermes:
     """Answers /v1/chat/completions from a script: `plan` is a list of
     (status, body, seconds to wait first); the last entry repeats. The
     status "drop" takes the question and closes the connection with no
-    reply."""
+    reply. PATCH /api/sessions/<id> is answered the way Hermes does it:
+    a title another session holds is refused, anything else is taken.
+    `patch_plan` holds, for a session, entries like those of `plan` to
+    answer its next requests with."""
 
     def __init__(self):
         self.requests = []          # (headers, body) of every POST
         self.plan = []
+        self.patches = []           # (session, headers, body) of every PATCH
+        self.patch_plan = {}
+        self.titles = {}            # the title each session holds
         self.key = "k" * 20
         fake = self
 
@@ -258,6 +282,32 @@ class FakeHermes:
                 except OSError:
                     pass            # the bridge stopped waiting
 
+            def do_PATCH(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                session = self.path.rpartition("/api/sessions/")[2]
+                fake.patches.append((session, dict(self.headers), body))
+                title = body.get("title")
+                if fake.patch_plan.get(session):
+                    status, reply, wait = fake.patch_plan[session].pop(0)
+                elif self.headers.get("Authorization") != "Bearer " + fake.key:
+                    status, reply, wait = refusal(401, "gateway_auth_failed")
+                elif title and any(held == title and holder != session
+                                   for holder, held in fake.titles.items()):
+                    status, reply, wait = refusal(400, "invalid_title")
+                else:
+                    if title:
+                        fake.titles[session] = title
+                    status, reply, wait = 200, {"object": "hermes.session"}, 0
+                time.sleep(wait)
+                try:
+                    if status == "drop":
+                        self.close_connection = True
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    else:
+                        self.reply(status, reply)
+                except OSError:
+                    pass            # the bridge stopped waiting
+
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
@@ -265,6 +315,11 @@ class FakeHermes:
 
     def keys(self):
         return [h.get("Idempotency-Key") for h, _ in self.requests]
+
+    def changes(self, run):
+        """What the PATCH requests for the session of call RUN asked for."""
+        session = "voice-%s-%s" % (time.strftime("%Y%m%d"), run)
+        return [body for where, _, body in self.patches if where == session]
 
 
 def said_ok(text, reason="stop", **extra):
@@ -291,7 +346,8 @@ b.LONG_POLL, b.TURN_DEADLINE = 5, 2
 
 def live_bridge(log_text=False, fresh_for=b.FRESH_FOR):
     hermes = b.Hermes(fake.url, env)
-    return b.Bridge("t" * 40, hermes.answer, log_text=log_text, fresh_for=fresh_for), hermes
+    return b.Bridge("t" * 40, hermes.answer, log_text=log_text, fresh_for=fresh_for,
+                    title_session=hermes.title_session), hermes
 
 
 def ask(bridge, run, message):
@@ -300,6 +356,17 @@ def ask(bridge, run, message):
     if turn is None:
         return at_once
     return bridge.reply(run, "/turn", turn)[0]
+
+
+def titled(run, wait=3):
+    """The log lines about the title of call RUN's session: looked for
+    until there is one, or for WAIT seconds."""
+    until = time.time() + wait
+    while True:
+        lines = [line for line in log.getvalue().splitlines() if f"run={run} session " in line]
+        if lines or time.time() >= until:
+            return lines
+        time.sleep(0.02)
 
 
 log = io.StringIO()
@@ -330,6 +397,106 @@ with contextlib.redirect_stdout(log):
     ask(bridge, "9.9..1", "Another call")
     check("another call has another session, with no dots in it",
           fake.requests[-1][0]["X-Hermes-Session-Id"] == "voice-%s-9-9--1" % time.strftime("%Y%m%d"))
+
+    # 1b. The session gets a title of the bridge's own, once, after the
+    # call's first answer. Three questions have been answered on call 41
+    # by now; the pause is for a second request, had one been sent.
+    WHEN = r"[A-Z][a-z]{2} [1-9]\d? \d\d:\d\d:\d\d"
+    lines = titled("41")
+    time.sleep(0.3)
+    sent = [(where, headers, body) for where, headers, body in fake.patches if where == session]
+    title = sent[0][2].get("title", "") if sent else ""
+    check("after its first answer a call's session is given a title: what it is and when, to the second",
+          bool(re.fullmatch("Voice call, " + WHEN, title)) and title == b.title_of(bridge.calls["41"])
+          and len(lines) == 1 and lines[0].endswith(f" session {session} titled"), (sent, lines))
+    check("that is all the request asks for, a real call is not archived, and the key goes with it",
+          bool(sent) and sent[0][2] == {"title": title}
+          and sent[0][1].get("Authorization") == "Bearer " + fake.key, sent)
+    check("the call's later questions send no second title",
+          len(sent) == 1 and len(titled("41")) == 1 and bridge.calls["41"].titled, (len(sent), titled("41")))
+    # A title another session holds is refused. Both calls are heard of
+    # in the same second here.
+    for run in ("101", "102"):
+        bridge.calls[run] = b.Call(run)
+    bridge.calls["102"].first_seen = bridge.calls["101"].first_seen
+    taken = b.title_of(bridge.calls["102"])
+    fake.titles.update({"held-by-another": taken, "and-by-another": f"{taken} (102)"})
+    fake.plan = [said_ok("Fine.")]
+    replies = [ask(bridge, run, "Is that name taken") for run in ("101", "102")]
+    lines = {run: titled(run) for run in ("101", "102")}
+    check("a title Hermes refuses as taken is sent once more with the call id after it",
+          fake.changes("101") == [{"title": taken}, {"title": f"{taken} (101)"}]
+          and len(lines["101"]) == 1 and "titled with the call id" in lines["101"][0],
+          (fake.changes("101"), lines["101"]))
+    ask(bridge, "102", "And the next question")
+    time.sleep(0.3)
+    check("refused again it is left: two requests, one line in the log, and never tried again",
+          fake.changes("102") == [{"title": taken}, {"title": f"{taken} (102)"}]
+          and len(titled("102")) == 1 and "not titled: 400 invalid_title" in lines["102"][0]
+          and replies == [{"state": "answered", "say": "Fine."}] * 2, (fake.changes("102"), titled("102")))
+    # Whatever becomes of the request, the caller has the answer first
+    # and the log has one line. The slow one is given up on after
+    # TITLE_TIMEOUT, well after the answer.
+    keep, b.TITLE_TIMEOUT = b.TITLE_TIMEOUT, 1
+    troubles = {"103": ((200, {}, 2.5), "TimeoutError"),
+                "104": (refusal(401, "gateway_auth_failed"), "401 gateway_auth_failed"),
+                "105": (refusal(404, "session_not_found"), "404 session_not_found"),
+                "106": (refusal(500, ""), "500"),
+                "107": (dropped(), "")}
+    answers, took = {}, {}
+    for run, (trouble, _) in troubles.items():
+        fake.patch_plan["voice-%s-%s" % (time.strftime("%Y%m%d"), run)] = [trouble]
+        fake.plan = [said_ok("The answer, as ever.")]
+        began = time.time()
+        answers[run] = [ask(bridge, run, "Does the title get in the way")]
+        took[run] = time.time() - began
+        answers[run].append(ask(bridge, run, "And at the next question"))
+    lines = {run: titled(run) for run in troubles}
+    time.sleep(0.3)
+    b.TITLE_TIMEOUT = keep
+    wrong = [run for run, (_, logged) in troubles.items()
+             if answers[run] != [{"state": "answered", "say": "The answer, as ever."}] * 2
+             or took[run] > 0.8 or len(fake.changes(run)) != 1 or len(titled(run)) != 1
+             or not re.search(r" not titled: %s\w*$" % logged, lines[run][0])]
+    check("a title request that is slow, refused (401, 404, 500) or dropped changes no answer, "
+          "delays none, is sent once and logged once", not wrong,
+          [(run, answers[run], round(took[run], 2), fake.changes(run), titled(run)) for run in wrong])
+    # A test's call id, as the smoke test and --test-tools make them up.
+    # The two are heard of two seconds apart, to have a title each.
+    for apart, run in enumerate(("smoke-1797958743", "tool-test-1797964026")):
+        bridge.calls[run] = b.Call(run)
+        bridge.calls[run].first_seen -= 2 * apart
+        fake.plan = [said_ok("Ready.")]
+        ask(bridge, run, "This is a test of the voice line")
+    lines = {run: titled(run) for run in ("smoke-1797958743", "tool-test-1797964026")}
+    wrong = [run for run in lines
+             if len(fake.changes(run)) != 1 or set(fake.changes(run)[0]) != {"title", "archived"}
+             or fake.changes(run)[0]["archived"] is not True
+             or not re.fullmatch("Voice line test, " + WHEN, fake.changes(run)[0]["title"])
+             or len(lines[run]) != 1 or "archived as a test" not in lines[run][0]]
+    check("a test's session is titled as a test and archived, in one request",
+          not wrong, [(run, fake.changes(run), lines[run]) for run in wrong])
+    # No answer, no request: a test that failed stays where it can be found.
+    fake.plan = [refusal(500, "")]
+    ask(bridge, "smoke-9", "This is a test of the voice line")
+    check("a call whose question got no answer is not titled, and a test that failed is not archived",
+          fake.changes("smoke-9") == [] and not titled("smoke-9", 0.3),
+          (fake.changes("smoke-9"), titled("smoke-9", 0)))
+    # Straight to the request, with a call whose time and id are the
+    # longest there are: its two titles are taken.
+    tested.session = "voice-20261222-" + tested.run[:40]
+    fake.titles.update({"held-by-a-third": b.title_of(tested),
+                        "and-by-a-fourth": f"{b.title_of(tested)} ({tested.run})"})
+    outcome = hermes.title_session(tested)
+    sent = [body for where, _, body in fake.patches if where == tested.session]
+    check("a test whose title is refused both times is archived all the same, and that is all",
+          sent == [{"title": "Voice line test, Dec 22 11:05:03", "archived": True},
+                   {"title": f"Voice line test, Dec 22 11:05:03 ({tested.run})", "archived": True},
+                   {"archived": True}]
+          and outcome == "not titled (400 invalid_title), archived as a test", (sent, outcome))
+    check("the longest title the bridge sends is within the hundred characters Hermes takes",
+          len(tested.run) == 64 and max(len(body.get("title", "")) for body in sent) <= 100,
+          [len(body.get("title", "")) for body in sent])
 
     # 2. Turns that end without an answer.
     fake.plan = [said_ok("Traceback: something broke", "error")]
@@ -768,6 +935,12 @@ with contextlib.redirect_stdout(log):
         reply = over_http("/turn", {"message": "What is the secret question", "run_id": 5})
         check("and answers a question through Hermes",
               reply == {"state": "answered", "say": "From the stand-in, a secret answer."}, reply)
+        for _ in range(100):
+            if fake.changes("5"):
+                break
+            time.sleep(0.05)
+        check("and then gives that call's session its title",
+              [set(change) for change in fake.changes("5")[:1]] == [{"title"}], fake.changes("5"))
     except Exception as exc:
         check("the script answers over HTTP", False, repr(exc))
     finally:
@@ -784,22 +957,35 @@ with contextlib.redirect_stdout(log):
 
     class Unserved:
         def __init__(self, address, handler, bridge, *more):
-            made["bridge"] = bridge
+            made[sys.argv[1]] = bridge
 
         def serve_forever(self):
             pass
 
     keep, b.Server = (b.Server, sys.argv), Unserved
-    sys.argv = [str(SCRIPT), "--live", "--hermes", fake.url, "--hermes-env", str(env)]
     try:
-        with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
-            b.main()
+        for mode in ("--live", "--stub"):
+            sys.argv = [str(SCRIPT), mode, "--hermes", fake.url, "--hermes-env", str(env)]
+            with contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
+                b.main()
     except SystemExit as stopped:
         made["stopped"] = stopped.code
     finally:
         b.Server, sys.argv = keep
     check("the live bridge is started with the limit on how long an answer stays fresh",
-          getattr(made.get("bridge"), "fresh_for", None) == b.FRESH_FOR, made)
+          getattr(made.get("--live"), "fresh_for", None) == b.FRESH_FOR, made)
+    # The stub, told where a Hermes is all the same, and asked under a
+    # test's call id and under a call's.
+    before = len(fake.requests), len(fake.patches)
+    replies = [ask(made["--stub"], run, "Is anyone there") for run in ("smoke-55", "55")] \
+        if "--stub" in made else []
+    time.sleep(0.3)
+    check("the stub bridge sends Hermes nothing, a title included",
+          [reply["state"] for reply in replies] == ["answered"] * 2
+          and getattr(made.get("--stub"), "title_session", "") is None
+          and (len(fake.requests), len(fake.patches)) == before
+          and not titled("smoke-55", 0) and not titled("55", 0),
+          (made, replies, len(fake.requests), len(fake.patches), before))
 
     # 11. Hermes not there at all.
     fake.server.shutdown()
@@ -821,10 +1007,16 @@ collected = [line for line in text.splitlines() if "run=41 answered" in line]
 check("and a turn that was waited for is not said to have had nobody",
       collected and not any("nobody waiting" in line for line in collected), collected)
 REASONS = ("finish_reason error", "finish_reason cancelled", "409 unknown_execution", "the deadline passed",
-           "429 rate_limit_exceeded", "502 agent_incomplete", "the reply could not be read", ": 401",
+           "429 rate_limit_exceeded", "502 agent_incomplete", "the reply could not be read", "s: 401,",
            "after admission_queued", "the call is nearly over", "the reply is over the size")
 missing = [reason for reason in REASONS if reason not in text]
 check("every failure has its reason in the log", not missing, missing)
+titles = [body["title"] for _, _, body in fake.patches if "title" in body]
+SHAPE = re.compile(r"Voice (call|line test), [A-Z][a-z]{2} [1-9]\d? \d\d:\d\d:\d\d( \([A-Za-z0-9_.-]{1,64}\))?")
+told = [title for title in titles
+        if not SHAPE.fullmatch(title) or any(word.lower() in title.lower() for word in WORDS)]
+check("no title has a word of the caller's or of Hermes' in it: what it is, when, and at most the call id",
+      titles and not told, told[:3])
 
 log = io.StringIO()
 with contextlib.redirect_stdout(log):

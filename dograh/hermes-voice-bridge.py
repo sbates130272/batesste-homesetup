@@ -77,6 +77,33 @@ allows a call. A turn the bridge stops waiting for carries on in Hermes,
 and so does one whose caller hung up; the full answer is in the Hermes
 session either way. Nobody can stop a question once it is asked.
 
+Left to itself Hermes titles a session from the first words spoken in
+it, so the bridge gives each of its sessions a title: "Voice call, Dec 22
+11:05:03", the time the bridge first heard of the call, by this host's
+clock. A call id that the smoke test or --test-tools made up (smoke-...,
+tool-test-...) gets "Voice line test, ..." and is archived in the same
+request, so that tests do not pile up in the chat list; a real call
+stays in it. That is one
+
+  PATCH http://127.0.0.1:8642/api/sessions/<session>    {"title": ...}
+
+with the same key, once a call, when the call's first answer is there.
+It is not sent sooner: Hermes makes the session while it works on the
+first question and says nothing until that turn ends. Hermes refuses a
+title that another session holds, archived or not, which is why this one
+has the seconds in it. Refused all the same, it is sent once more with
+the call id after it and then left; a test is then archived without a
+title. Each request is given TITLE_TIMEOUT seconds and none is sent
+again. Whatever comes of it is one line in the log and nothing on the
+call: the thread that asked Hermes lets the answer go first and sends
+this afterwards, so no caller waits for it. Hermes counts a title set
+this way as the owner's own, and its title model leaves those alone. A
+call that never got an answer gets no title, and a test that never got
+one is not archived: it stays in the list under the title Hermes gave
+it, which is where to look for what went wrong. A bridge restarted in
+the middle of a call titles the session again, from when it next heard
+of the call.
+
 What comes back is cleaned before it is read out (spoken()): no markdown,
 code, links, tables or pictographs, one line, at most MAX_SAY characters.
 A failure is a sentence too; they are the constants below.
@@ -98,7 +125,8 @@ be an echo before Hermes sees it.
 
 Live mode logs no words, only lengths, states, times and the session id:
 the Hermes session holds the transcript. --log-text adds the first 200
-characters of each question and answer, for a trial.
+characters of each question and answer, for a trial. The session's title
+has no word of the caller's in it either.
 
 Stub mode (--stub)
 
@@ -279,6 +307,12 @@ ECHO_AFTER = 20
 ECHO_MIN_WORDS = 4
 ECHO_SHARE = 0.6     # of the answer's words found in the message, in order
 ECHO_TAIL = 0.7      # of the message's words that are the answer's last words
+# How long Hermes is given for each request that titles a session. Nobody
+# waits on it: the call's answer is let go first.
+TITLE_TIMEOUT = 10
+# The call ids the smoke test and --test-tools make up (tests/run.sh
+# checks that both are still known here). A call from Dograh has a number.
+TEST_RUN_RE = re.compile(r"(?:smoke|tool-test)(?:-|\Z)")
 
 VOICE_NOTE = (
     "This message comes from the voice line. The owner is on a call: a speech "
@@ -692,6 +726,7 @@ class Call:
         self.run = run
         self.first_seen = self.last_used = time.time()
         self.session = None       # the Hermes session, named at the first question
+        self.titled = False       # that session was given its title, or it was tried
         self.stuck = False        # Hermes will take nothing more on that session
         # Questions sent to Hermes whose fate is not known, by their bare
         # words: (key, the words as sent, when first asked). The same
@@ -716,6 +751,17 @@ class Turn:
         self.delivered = False
         self.handed = 0           # requests the answer was sent to
         self.waiters = 0
+
+
+def title_of(call):
+    """What CALL's Hermes session is called in the chat list: what it is,
+    and when the bridge first heard of it by this host's clock. To the
+    second, because Hermes refuses a title that another session holds and
+    two calls can start in one minute. None of the caller's words."""
+    at = time.localtime(call.first_seen)
+    kind = "Voice line test" if TEST_RUN_RE.match(call.run) else "Voice call"
+    return "%s, %s %d %s" % (kind, time.strftime("%b", at), at.tm_mday,
+                             time.strftime("%H:%M:%S", at))
 
 
 class Hermes:
@@ -957,20 +1003,55 @@ class Hermes:
             maybe_taken = True
             raise given_up(TURN_FAILED, f"{status} {code}")
 
+    def title_session(self, call):
+        """Give CALL's session its title and, when the call is a test,
+        archive it. Returns what the log should say of it: statuses, no
+        words. Three requests at most, each given TITLE_TIMEOUT: the
+        title, the title with the call id after it if Hermes says the
+        first is taken, and for a test the archiving alone if it says
+        that of both."""
+        test = bool(TEST_RUN_RE.match(call.run))
+        title = title_of(call)
+        changes = [{"title": title}, {"title": f"{title} ({call.run})"}]
+        if test:
+            changes = [dict(change, archived=True) for change in changes] + [{"archived": True}]
+        failed = "not titled or archived: " if test else "not titled: "
+        path = "/api/sessions/" + urllib.parse.quote(call.session, safe="")
+        for tries, change in enumerate(changes, start=1):
+            try:
+                status, data, _ = self.request(
+                    "PATCH", path, TITLE_TIMEOUT, body=json.dumps(change).encode(), headers={
+                        "Authorization": "Bearer " + self.key,
+                        "Content-Type": "application/json"})
+            except (OSError, http.client.HTTPException) as exc:
+                return failed + type(exc).__name__
+            code = self.error_code(data)
+            # Hermes says this of a title it will not take; it changes
+            # nothing else in a request it refuses that way.
+            if status != 400 or code != "invalid_title":
+                break
+        if status != 200:
+            return failed + f"{status} {code}".rstrip()
+        how = ("titled", "titled with the call id, the title alone being taken",
+               "not titled (400 invalid_title)")[tries - 1]
+        return how + (", archived as a test" if test else "")
+
 
 class Bridge:
-    def __init__(self, token, answer, log_text, fresh_for=None):
+    def __init__(self, token, answer, log_text, fresh_for=None, title_session=None):
         """ANSWER(turn, call) returns what to say, or raises Failed.
         LOG_TEXT: whether words go into the log. FRESH_FOR: how long
         what nobody collected is given as it is to the same question
         asked again. After that an answer gets FIRST_ASKED before it,
         for which ANSWER leaves room, and a failure is not given: the
         question is asked again. (None: as it is, for as long as it is
-        remembered.)"""
+        remembered.) TITLE_SESSION(call), if there is one, is run once
+        after a call's first answer and returns what to log about it."""
         self.token = ("Bearer " + token).encode()
         self.answer = answer
         self.log_text = log_text
         self.fresh_for = fresh_for
+        self.title_session = title_session
         self.turns = {}
         self.calls = {}
         self.lock = threading.Lock()
@@ -1035,6 +1116,19 @@ class Bridge:
         # answer: the call may be over, and nothing else will say so.
         self.log(f"run={run} {turn.state} after {turn.finished - turn.started:.0f}s{why}, "
                  f"say {self.shown(turn.say)}" + (", nobody waiting" if alone else "") + where)
+        # The answer is out of this thread's hands, so what follows keeps
+        # nobody waiting. Once a call, whatever comes of it.
+        if self.title_session is None or turn.state != "answered":
+            return
+        with self.lock:
+            first, call.titled = not call.titled, True
+        if not first:
+            return
+        try:
+            outcome = self.title_session(call)
+        except Exception as exc:
+            outcome = f"not titled: {type(exc).__name__}"
+        self.log(f"run={run} session {call.session} {outcome}")
 
     def _prune(self, now):
         for key in [k for k, t in self.turns.items()
@@ -1532,7 +1626,8 @@ def main():
     # from being written.
     sys.stdout.reconfigure(errors="backslashreplace")
     if args.live:
-        bridge = Bridge(token, hermes.answer, log_text=args.log_text, fresh_for=FRESH_FOR)
+        bridge = Bridge(token, hermes.answer, log_text=args.log_text, fresh_for=FRESH_FOR,
+                        title_session=hermes.title_session)
         mode = "live"
     else:
         bridge = Bridge(token, lambda turn, call: stub_answer(turn.message), log_text=True)

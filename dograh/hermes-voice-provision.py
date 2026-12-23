@@ -38,6 +38,9 @@ how a caller's turn ends.
 --test-tools then has Dograh run both tools once outside any call, with a
 made-up call id: the request goes from Dograh's container to the bridge
 with the stored credential, so it proves that path without a browser.
+Against a live bridge that is one small Hermes turn, in a session of its
+own that the bridge titles "Voice line test, <when>" and archives once
+the answer is in, so it is not in the chat list.
 
 Usage:
     ./hermes-voice-provision.py [--api URL] [--bridge URL] [--name NAME]

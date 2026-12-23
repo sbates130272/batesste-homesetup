@@ -321,7 +321,11 @@ voice-agent platform, as a Docker Compose stack on the home server.
 It gives a browser on the tailnet a spoken conversation, and through a
 small bridge (`hermes-voice-bridge.py`) that conversation is with
 Hermes: the agent on the call passes what was said to the bridge, the
-bridge asks Hermes' default agent, and the answer is read out. The
+bridge asks Hermes' default agent, and the answer is read out. Each
+call is a Hermes session of its own, which the bridge titles
+`Voice call, Dec 22 11:05:03` once the first answer is in; what a smoke
+test or `--test-tools` leaves behind is titled `Voice line test, ...`
+and archived, so it is not in the chat list. The
 voice line is at `https://dograh.fold-leaffish.ts.net/`, which sends
 the browser on to a page with one button, Call Hermes. That page is
 made for a phone: the Dograh editor is wider than a phone's screen

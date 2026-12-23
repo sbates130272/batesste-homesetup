@@ -63,6 +63,24 @@ if [ "$(sed -n 's/^GREETING = //p' "$DOGRAH/hermes-voice-provision.py")" = \
 else
     fail "the bridge and the agent have the same greeting"
 fi
+# The bridge archives the Hermes session of a test, and knows a test by
+# the call id the smoke test or --test-tools made up for it.
+if HOME="$T" python3 -B - "$DOGRAH" <<'PY'
+import importlib.util, pathlib, re, sys
+
+dograh = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("bridge", dograh / "hermes-voice-bridge.py")
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+made_up = [re.search(r'^\s*(?:run|call_id) = "(.+)" % time\.time\(\)$', (dograh / name).read_text(), re.M)
+           for name in ("hermes-voice-smoke.sh", "hermes-voice-provision.py")]
+sys.exit(0 if all(found and bridge.TEST_RUN_RE.match(found.group(1) % 1) for found in made_up) else 1)
+PY
+then
+    ok "the bridge knows the call ids the smoke test and --test-tools make up"
+else
+    fail "the bridge knows the call ids the smoke test and --test-tools make up"
+fi
 # What it would send, with no network and no secrets.
 HOME="$T" python3 -B "$DOGRAH/hermes-voice-provision.py" --print-payloads > "$T/payloads.json"
 python3 - "$T/payloads.json" <<'PY' > "$T/payloads.out" 2>&1 || true

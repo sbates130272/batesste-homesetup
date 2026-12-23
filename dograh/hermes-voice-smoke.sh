@@ -20,7 +20,9 @@
 # Against a live bridge a /turn is a real question to Hermes, so:
 #   5. Hermes is up and takes the bridge's key (the bridge's own check);
 #   6. only with SMOKE_LIVE_TURN=1: one small question is asked, and the
-#      answer has to come back fit to read aloud.
+#      answer has to come back fit to read aloud. That leaves one Hermes
+#      session behind, which the bridge titles "Voice line test, <when>"
+#      and archives once the answer is in, so it is not in the chat list.
 #
 # The token is read from the secrets file here and handed to the container
 # in the environment, never on a command line, and is never printed. A
