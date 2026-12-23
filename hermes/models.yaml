@@ -231,7 +231,7 @@ delegation:
     - provider: amd-laptop
       model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
   child_timeout_seconds: 600
-  max_concurrent_children: 6
+  max_concurrent_children: 3
   max_spawn_depth: 2
   # Which advanced-delegation mode is live: default | model_map |
   # profile_routes. In model_map a task that picks no route runs on the
@@ -302,8 +302,9 @@ auxiliary:
     model: ''
   # Qwen4 is a reasoning model and thinks before every answer, including
   # "write a six-word title". Hermes forwards extra_body verbatim, and
-  # chat_template_kwargs is the form both loom-serve and llama.cpp act
-  # on (the loom model card documents it). Applied only to the tasks
+  # Lemonade 2026.52 honours reasoning_effort natively, independent of
+  # the chat template, on both loom and FLM (measured 2026-12-23: 0.29 s
+  # vs 2.59 s on Qwen4, 1.4 s vs 11 s on qwen3.5-4b-FLM). Applied only to the tasks
   # that are lookups or formatting; the ones that exercise judgement
   # keep thinking.
   vision: {<<: *aux, timeout: 120, download_timeout: 30}
@@ -311,7 +312,7 @@ auxiliary:
   approval:
     <<: *aux
     timeout: 30
-    extra_body: &nothink {chat_template_kwargs: {enable_thinking: false}}
+    extra_body: &nothink {reasoning_effort: none}
   mcp: {<<: *aux, timeout: 30, extra_body: *nothink}
   title_generation: {<<: *aux, timeout: 30, extra_body: *nothink}
   tts_audio_tags: {<<: *aux, timeout: 30, extra_body: *nothink}

@@ -945,13 +945,21 @@ with a real title-generation prompt:
 | `chat_template_kwargs: {enable_thinking: false}` | 0.27 s | 7 | "Restarting Failed Systemd Unit" |
 | `/no_think` in the prompt | 2.98 s | 300 | *empty — the suffix does nothing* |
 
-So the default is not merely slow, it returns nothing at all. `models.yaml`
-sets `auxiliary.<task>.extra_body.chat_template_kwargs.enable_thinking:
-false` on the tasks that are lookups or formatting (titles, approvals,
+On Qwen4 under Lemonade 2026.52 (2026-12-23) the default now answers
+within the cap but still thinks (2.59 s, 182 tokens); `reasoning_effort:
+none` gives 0.29 s and 8 tokens, matching `enable_thinking: false` (0.40 s)
+without depending on the chat template. On `qwen3.5-4b-FLM` both forms
+take 1.4 s against 11 s by default. `low` still thinks, and `medium` and
+`high` hit a 300-token cap with an empty answer, so only `none` is useful.
+`models.yaml` sets `auxiliary.<task>.extra_body.reasoning_effort: none`
+on the tasks that are lookups or formatting (titles, approvals,
 MCP, TTS tags, profile describer) and leaves it on for the ones that are
 judgement (compression, triage, kanban decomposition, vision, curator,
-monitor). The Loom model card documents the same switch, so it carries
-over; it has not been re-measured on Qwen4.
+monitor).
+
+Delegation runs `max_concurrent_children: 3`: two simultaneous requests
+to strix took 1.43 s against 0.79 s for one, so a wider fan-out mostly
+queues behind the main model.
 
 ### How the provider is named
 
