@@ -198,6 +198,23 @@ while IFS= read -r stale; do
     fi
 done < <(sudo find "${CONFIG_DIR}/packages" -maxdepth 1 -name '*.yaml' -printf '%f\n' 2>/dev/null)
 
+# Helper scripts (e.g. the Hermes webhook relay) mirror the same way
+# packages do: installed on change. No stale-removal here on purpose --
+# the directory also holds host-only files (the route secret) that the
+# repo must not delete.
+run sudo mkdir -p "${CONFIG_DIR}/scripts"
+for src in "${SCRIPT_DIR}"/scripts/*; do
+    [[ -f "${src}" ]] || continue
+    name="$(basename "${src}")"
+    if sudo cmp -s "${src}" "${CONFIG_DIR}/scripts/${name}" 2>/dev/null; then
+        echo "    scripts/${name} (unchanged)"
+    else
+        run sudo install -m 755 -o root -g root "${src}" "${CONFIG_DIR}/scripts/${name}"
+        echo "    scripts/${name}"
+        config_changed=true
+    fi
+done
+
 for f in "${INCLUDE_FILES[@]}"; do
     if sudo test -e "${CONFIG_DIR}/${f}"; then
         echo "    ${f} (exists)"
@@ -222,11 +239,17 @@ done
 # So the store is what this repo writes. `stable` is what Home
 # Assistant uses on every normal start once yaml_migration_done is
 # set, and pending is cleared so no trial is ever staged.
+#
+# The store's version is Home Assistant's to raise. 2026.12 writes 3.2
+# where 2026.9 wrote 2.2, with the same keys in `stable`. Writing 2.2
+# over that made every deploy stop the container, put the old number
+# back and start it again, for Home Assistant to migrate the store
+# forward once more. So a store past version 2 keeps its version, and
+# only an older or a missing one is written as 2.2.
 
 http_store="${CONFIG_DIR}/.storage/http"
 readonly HTTP_STORE_JQ='
-.version = 2
-| .minor_version = 2
+(if (.version // 0) > 2 then . else (.version = 2 | .minor_version = 2) end)
 | .key = "http"
 | .data.stable = ((.data.stable // {})
     + { server_port: 8123,

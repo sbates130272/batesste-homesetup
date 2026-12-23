@@ -25,7 +25,7 @@ services:
     # invocation -- into an unannounced major upgrade, and Home
     # Assistant ships breaking changes monthly. Moving this line is how
     # upgrades happen, deliberately and in a commit.
-    image: ghcr.io/home-assistant/home-assistant:2026.9.2
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2
     container_name: batesste-home-assistant
     restart: unless-stopped
 

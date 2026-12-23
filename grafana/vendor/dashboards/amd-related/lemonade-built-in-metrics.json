@@ -66,10 +66,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 4,
-        "w": 4,
         "x": 0,
-        "y": 0
+        "y": 0,
+        "w": 4,
+        "h": 4
       },
       "id": 1,
       "options": {
@@ -97,8 +97,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_server_up",
-          "legendFormat": "server",
+          "expr": "lemonade_server_up{server_name=~\"$instance\"}",
+          "legendFormat": "{{server_name}}",
           "range": true,
           "refId": "A"
         }
@@ -132,10 +132,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 4,
-        "w": 4,
         "x": 4,
-        "y": 0
+        "y": 0,
+        "w": 4,
+        "h": 4
       },
       "id": 2,
       "options": {
@@ -163,8 +163,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_loaded_models",
-          "legendFormat": "loaded",
+          "expr": "lemonade_loaded_models{server_name=~\"$instance\"}",
+          "legendFormat": "Loaded",
           "range": true,
           "refId": "A"
         }
@@ -198,10 +198,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 4,
-        "w": 4,
         "x": 8,
-        "y": 0
+        "y": 0,
+        "w": 4,
+        "h": 4
       },
       "id": 3,
       "options": {
@@ -229,8 +229,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(lemonade_requests_total)",
-          "legendFormat": "requests",
+          "expr": "sum(lemonade_requests_total{server_name=~\"$instance\"})",
+          "legendFormat": "Requests",
           "range": true,
           "refId": "A"
         }
@@ -282,10 +282,10 @@
         ]
       },
       "gridPos": {
-        "h": 11,
-        "w": 12,
         "x": 12,
-        "y": 0
+        "y": 0,
+        "w": 12,
+        "h": 11
       },
       "id": 4,
       "options": {
@@ -300,7 +300,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_model_info",
+          "expr": "lemonade_model_info{server_name=~\"$instance\"}",
           "format": "table",
           "instant": true,
           "legendFormat": "__auto",
@@ -398,10 +398,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 4
+        "y": 4,
+        "w": 12,
+        "h": 7
       },
       "id": 5,
       "options": {
@@ -432,8 +432,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(lemonade_requests_total[$__rate_interval]))",
-          "legendFormat": "all requests",
+          "expr": "sum(rate(lemonade_requests_total{server_name=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "All Requests",
           "range": true,
           "refId": "A"
         },
@@ -443,13 +443,217 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model_name) (rate(lemonade_model_requests_total[$__rate_interval]))",
+          "expr": "sum by (model_name) (rate(lemonade_model_requests_total{server_name=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{model_name}}",
           "range": true,
           "refId": "B"
         }
       ],
       "title": "Request Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sustained prompt (input) throughput per model and server: windowed rate of the prompt-token counter, summed over duplicate label series (recipe/device). Robust against the gauge metric's spikes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "showValues": false,
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 11,
+        "w": 24,
+        "h": 13
+      },
+      "id": 103,
+      "options": {
+        "annotations": {
+          "clustering": -1,
+          "multiLane": false
+        },
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.0.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (server_name, model_name) (rate(lemonade_model_prompt_tokens_total{server_name=~\"$instance\", type=\"llm\"}[$__rate_interval]))",
+          "legendFormat": "{{server_name}} / {{model_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Prompt Tokens/Second",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sustained decode (output) throughput per model and server: windowed rate of the output-token counter, summed over duplicate label series (recipe/device). Robust against the gauge metric's spikes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "showValues": false,
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "tok/s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 24,
+        "h": 13
+      },
+      "id": 102,
+      "options": {
+        "annotations": {
+          "clustering": -1,
+          "multiLane": false
+        },
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.0.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (server_name, model_name) (rate(lemonade_model_output_tokens_total{server_name=~\"$instance\", type=\"llm\"}[$__rate_interval]))",
+          "legendFormat": "{{server_name}} / {{model_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Output Tokens/Second",
       "type": "timeseries"
     },
     {
@@ -511,10 +715,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 11
+        "y": 37,
+        "w": 12,
+        "h": 7
       },
       "id": 7,
       "options": {
@@ -545,7 +749,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_model_time_to_first_token_seconds",
+          "expr": "lemonade_model_time_to_first_token_seconds{server_name=~\"$instance\"}",
           "legendFormat": "{{model_name}}",
           "range": true,
           "refId": "A"
@@ -613,10 +817,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 11
+        "y": 37,
+        "w": 12,
+        "h": 7
       },
       "id": 6,
       "options": {
@@ -647,8 +851,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(lemonade_input_tokens_total)",
-          "legendFormat": "input tokens",
+          "expr": "sum(lemonade_input_tokens_total{server_name=~\"$instance\"})",
+          "legendFormat": "Input Tokens",
           "range": true,
           "refId": "A"
         },
@@ -658,8 +862,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(lemonade_output_tokens_total)",
-          "legendFormat": "output tokens",
+          "expr": "sum(lemonade_output_tokens_total{server_name=~\"$instance\"})",
+          "legendFormat": "Output Tokens",
           "range": true,
           "refId": "B"
         }
@@ -736,10 +940,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 18
+        "y": 44,
+        "w": 12,
+        "h": 7
       },
       "id": 9,
       "options": {
@@ -770,7 +974,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_cpu_usage_percent",
+          "expr": "lemonade_cpu_usage_percent{server_name=~\"$instance\"}",
           "legendFormat": "CPU",
           "range": true,
           "refId": "A"
@@ -781,7 +985,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_gpu_usage_percent",
+          "expr": "lemonade_gpu_usage_percent{server_name=~\"$instance\"}",
           "legendFormat": "GPU",
           "range": true,
           "refId": "B"
@@ -792,7 +996,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_npu_usage_percent",
+          "expr": "lemonade_npu_usage_percent{server_name=~\"$instance\"}",
           "legendFormat": "NPU",
           "range": true,
           "refId": "C"
@@ -860,10 +1064,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 18
+        "y": 44,
+        "w": 12,
+        "h": 7
       },
       "id": 8,
       "options": {
@@ -894,7 +1098,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_model_tokens_per_second",
+          "expr": "lemonade_model_tokens_per_second{server_name=~\"$instance\"}",
           "legendFormat": "{{model_name}}",
           "range": true,
           "refId": "A"
@@ -962,10 +1166,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 25
+        "y": 51,
+        "w": 12,
+        "h": 7
       },
       "id": 11,
       "options": {
@@ -996,7 +1200,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_max_loaded_models",
+          "expr": "lemonade_max_loaded_models{server_name=~\"$instance\"}",
           "legendFormat": "{{type}}",
           "range": true,
           "refId": "A"
@@ -1064,10 +1268,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 25
+        "y": 51,
+        "w": 12,
+        "h": 7
       },
       "id": 10,
       "options": {
@@ -1098,7 +1302,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_memory_used_gb",
+          "expr": "lemonade_memory_used_gb{server_name=~\"$instance\"}",
           "legendFormat": "Memory",
           "range": true,
           "refId": "A"
@@ -1109,7 +1313,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_vram_used_gb",
+          "expr": "lemonade_vram_used_gb{server_name=~\"$instance\"}",
           "legendFormat": "VRAM",
           "range": true,
           "refId": "B"
@@ -1177,10 +1381,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 32
+        "y": 58,
+        "w": 12,
+        "h": 7
       },
       "id": 13,
       "options": {
@@ -1211,9 +1415,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "1 / lemonade_model_tokens_per_second",
+          "expr": "1 / lemonade_model_tokens_per_second{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "avg s/token {{model_name}}",
+          "legendFormat": "Avg S/Output Token {{model_name}}",
           "range": true,
           "refId": "A"
         }
@@ -1280,10 +1484,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 32
+        "y": 58,
+        "w": 12,
+        "h": 7
       },
       "id": 12,
       "options": {
@@ -1314,8 +1518,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_llamacpp_requests_processing",
-          "legendFormat": "processing {{model_name}}",
+          "expr": "lemonade_llamacpp_requests_processing{server_name=~\"$instance\"}",
+          "legendFormat": "Processing {{model_name}}",
           "range": true,
           "refId": "A"
         },
@@ -1325,13 +1529,13 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_llamacpp_requests_deferred",
-          "legendFormat": "deferred {{model_name}}",
+          "expr": "lemonade_llamacpp_requests_deferred{server_name=~\"$instance\"}",
+          "legendFormat": "Deferred {{model_name}}",
           "range": true,
           "refId": "B"
         }
       ],
-      "title": "llama.cpp Queue",
+      "title": "Llama.cpp Queue",
       "type": "timeseries"
     },
     {
@@ -1393,10 +1597,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 39
+        "y": 65,
+        "w": 12,
+        "h": 7
       },
       "id": 15,
       "options": {
@@ -1427,9 +1631,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_llamacpp_prompt_tokens_seconds",
+          "expr": "lemonade_llamacpp_prompt_tokens_seconds{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "prompt {{model_name}}",
+          "legendFormat": "Prompt {{model_name}}",
           "range": true,
           "refId": "A"
         },
@@ -1439,14 +1643,14 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_llamacpp_predicted_tokens_seconds",
+          "expr": "lemonade_llamacpp_predicted_tokens_seconds{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "predicted {{model_name}}",
+          "legendFormat": "Output Tokens {{model_name}}",
           "range": true,
           "refId": "B"
         }
       ],
-      "title": "llama.cpp Token Throughput",
+      "title": "Llama.cpp Token Throughput",
       "type": "timeseries"
     },
     {
@@ -1508,10 +1712,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 39
+        "y": 65,
+        "w": 12,
+        "h": 7
       },
       "id": 14,
       "options": {
@@ -1542,9 +1746,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "lemonade_model_output_tokens",
+          "expr": "lemonade_model_output_tokens{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "tokens {{model_name}}",
+          "legendFormat": "Output Tokens {{model_name}}",
           "range": true,
           "refId": "A"
         }
@@ -1611,10 +1815,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 46
+        "y": 72,
+        "w": 12,
+        "h": 7
       },
       "id": 17,
       "options": {
@@ -1645,9 +1849,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "amd_gpu_edge_temperature",
+          "expr": "amd_gpu_edge_temperature{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "edge {{hostname}} gpu={{gpu_id}}",
+          "legendFormat": "Edge {{hostname}} GPU={{gpu_id}}",
           "range": true,
           "refId": "A"
         },
@@ -1657,9 +1861,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "amd_gpu_junction_temperature",
+          "expr": "amd_gpu_junction_temperature{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "junction {{hostname}} gpu={{gpu_id}}",
+          "legendFormat": "Junction {{hostname}} GPU={{gpu_id}}",
           "range": true,
           "refId": "B"
         },
@@ -1669,9 +1873,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "amd_gpu_memory_temperature",
+          "expr": "amd_gpu_memory_temperature{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "memory {{hostname}} gpu={{gpu_id}}",
+          "legendFormat": "Memory {{hostname}} GPU={{gpu_id}}",
           "range": true,
           "refId": "C"
         }
@@ -1738,10 +1942,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 46
+        "y": 72,
+        "w": 12,
+        "h": 7
       },
       "id": 16,
       "options": {
@@ -1772,9 +1976,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "rate(lemonade_llamacpp_prompt_tokens_total[$__rate_interval])",
+          "expr": "rate(lemonade_llamacpp_prompt_tokens_total{server_name=~\"$instance\"}[$__rate_interval])",
           "instant": false,
-          "legendFormat": "prompt tokens/s {{model_name}}",
+          "legendFormat": "Prompt Tokens/s {{model_name}}",
           "range": true,
           "refId": "A"
         },
@@ -1784,9 +1988,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "rate(lemonade_llamacpp_tokens_predicted_total[$__rate_interval])",
+          "expr": "rate(lemonade_llamacpp_tokens_predicted_total{server_name=~\"$instance\"}[$__rate_interval])",
           "instant": false,
-          "legendFormat": "predicted tokens/s {{model_name}}",
+          "legendFormat": "Output Tokens/s {{model_name}}",
           "range": true,
           "refId": "B"
         },
@@ -1796,14 +2000,14 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "rate(lemonade_llamacpp_n_decode_total[$__rate_interval])",
+          "expr": "rate(lemonade_llamacpp_n_decode_total{server_name=~\"$instance\"}[$__rate_interval])",
           "instant": false,
-          "legendFormat": "decode calls/s {{model_name}}",
+          "legendFormat": "Output Token Decode Calls/s {{model_name}}",
           "range": true,
           "refId": "C"
         }
       ],
-      "title": "llama.cpp Backend Counters",
+      "title": "Llama.cpp Backend Counters",
       "type": "timeseries"
     },
     {
@@ -1866,10 +2070,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 0,
-        "y": 53
+        "y": 79,
+        "w": 12,
+        "h": 7
       },
       "id": 18,
       "options": {
@@ -1900,9 +2104,9 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "amd_gpu_average_package_power",
+          "expr": "amd_gpu_average_package_power{server_name=~\"$instance\"}",
           "instant": false,
-          "legendFormat": "package {{hostname}} gpu={{gpu_id}}",
+          "legendFormat": "Package {{hostname}} GPU={{gpu_id}}",
           "range": true,
           "refId": "A"
         }
@@ -1971,10 +2175,10 @@
         "overrides": []
       },
       "gridPos": {
-        "h": 7,
-        "w": 12,
         "x": 12,
-        "y": 53
+        "y": 79,
+        "w": 12,
+        "h": 7
       },
       "id": 19,
       "options": {
@@ -2005,14 +2209,220 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "(amd_gpu_used_vram / amd_gpu_total_vram) * 100",
+          "expr": "(amd_gpu_used_vram{server_name=~\"$instance\"} / amd_gpu_total_vram{server_name=~\"$instance\"}) * 100",
           "instant": false,
-          "legendFormat": "vram {{hostname}} gpu={{gpu_id}}",
+          "legendFormat": "VRAM {{hostname}} GPU={{gpu_id}}",
           "range": true,
           "refId": "A"
         }
       ],
       "title": "External AMD GPU VRAM Percent",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Average input sequence length (prompt tokens per request) over the last 5 minutes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "showValues": false,
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 86,
+        "w": 12,
+        "h": 7
+      },
+      "id": 100,
+      "options": {
+        "annotations": {
+          "clustering": -1,
+          "multiLane": false
+        },
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.0.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "rate(lemonade_input_tokens_total{server_name=~\"$instance\"}[5m]) / rate(lemonade_requests_total{server_name=~\"$instance\"}[5m])",
+          "instant": false,
+          "legendFormat": "Avg ISL {{server_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Average Input Sequence Length",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Average output sequence length (generated tokens per request) over the last 5 minutes.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "showValues": false,
+            "spanNulls": true,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 86,
+        "w": 12,
+        "h": 7
+      },
+      "id": 101,
+      "options": {
+        "annotations": {
+          "clustering": -1,
+          "multiLane": false
+        },
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "13.0.2",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "rate(lemonade_output_tokens_total{server_name=~\"$instance\"}[5m]) / rate(lemonade_requests_total{server_name=~\"$instance\"}[5m])",
+          "instant": false,
+          "legendFormat": "Avg OSL {{server_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Average Output Sequence Length",
       "type": "timeseries"
     },
     {
@@ -2041,7 +2451,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 60
+        "y": 93
       },
       "id": 20,
       "options": {
@@ -2074,7 +2484,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "count by (type) (lemonade_model_info)",
+          "expr": "count by (type) (lemonade_model_info{server_name=~\"$instance\"})",
           "legendFormat": "{{type}}",
           "range": true,
           "refId": "A"
@@ -2127,11 +2537,11 @@
           "uid": "ae8pyuqoyonpca"
         },
         "definition": "label_values(lemonade_server_up,server_name)",
-        "description": "The server to display stats for.",
+        "description": "One or more servers to display stats for. Select All to show every Lemonade server.",
         "hide": 0,
-        "includeAll": false,
+        "includeAll": true,
         "label": "Instance",
-        "multi": false,
+        "multi": true,
         "name": "instance",
         "options": [],
         "query": {
