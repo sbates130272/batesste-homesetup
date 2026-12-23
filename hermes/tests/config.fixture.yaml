@@ -24,6 +24,9 @@ skills:
     - ~/.hermes/skills/custom
   hooks[0]: session-title-clamp
 timezone: America/Edmonton
+kanban:
+  dispatch_in_gateway: false
+  failure_limit: 2
 dashboard:
   basic_auth:
     username: fixture-user

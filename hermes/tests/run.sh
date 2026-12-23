@@ -71,6 +71,8 @@ checks = {
     "dead keys removed": "hooks[0]" not in c["skills"] and "whatsapp" not in c["display"]
         and "request_timeout_seconds" not in c["providers"]["snoc-strix"],
     "installer keys untouched": c["display"]["skin"] == "daylight" and c["timezone"] == "America/Edmonton",
+    "kanban dispatcher switched back on, its other keys kept": c["kanban"]["dispatch_in_gateway"] is True
+        and c["kanban"]["failure_limit"] == 2 and c["kanban"]["default_assignee"] == "default",
     "plugins appended, defaults kept": c["plugins"]["enabled"][:2] == ["google", "qqbot"]
         and "hermes-talk" in c["plugins"]["enabled"],
     "webapp asserted": c["webapp"]["port"] == 9119 and c["webapp"]["host"] == "127.0.0.1",
@@ -612,6 +614,9 @@ checks = {
     "a profile gets the plugins declared for every agent, and only those":
         bool(for_all) and bool(default_only)
         and (coder.get("plugins") or {}).get("enabled") == for_all,
+    # One dispatcher, in the gateway, reads the main config and no other.
+    "the kanban block is not pushed down to a profile":
+        "kanban" not in coder and "kanban" not in life,
 }
 for name, passed in checks.items():
     print(("ok    " if passed else "FAIL  ") + name)
@@ -1230,6 +1235,362 @@ printf 'FIREFLY_API_TOKEN=x\nAPI_SERVER_KEY=x\nWHATSAPP_HOME_CHANNEL=x\n' >> "$T
 sed -i '/^HERMES_CUSTOM_/d' "$T/agent"
 HERMES_ENV="$T/agent" "$HERMES/check-env.sh" > "$T/env2.out" 2>&1 \
     && ok "complete file passes" || { fail "complete file passes"; sed 's/^/        /' "$T/env2.out"; }
+
+echo "== kanban_dispatcher_check.sh"
+# A home and a /proc made here and read instead of the real ones: a
+# gateway (pid 4242) with the dispatcher lock on one of its descriptors,
+# the way the kernel shows it, and a lock of its own on another file;
+# and a chat (pid 4300) with "kanban daemon" in its prompt, which is no
+# daemon.
+K="$T/kanban-home"
+P="$T/kanban-proc"
+mkdir -p "$K/kanban" "$K/logs"
+: > "$K/kanban/.dispatcher.lock"
+: > "$K/kanban/other.lock"
+lock_inode=$(stat -c %i "$K/kanban/.dispatcher.lock")
+launcher='from hermes_cli.main import main'
+flock='FLOCK  ADVISORY  WRITE'
+opens() {  # opens <pid> <fd> <file> [lock]: a descriptor of a process, and the lock taken on it
+    local inode
+    inode=$(stat -c %i "$3")
+    mkdir -p "$P/$1/fd" "$P/$1/fdinfo"
+    ln -sfn "$3" "$P/$1/fd/$2"
+    printf 'pos:\t0\nflags:\t02102002\nmnt_id:\t29\nino:\t%s\n' "$inode" > "$P/$1/fdinfo/$2"
+    [ -n "${4:-}" ] || return 0
+    printf 'lock:\t1: %s %s 08:01:%s 0 EOF\n' "$4" "$1" "$inode" >> "$P/$1/fdinfo/$2"
+    printf '1: %s %s 08:01:%s 0 EOF\n' "$4" "$1" "$inode" >> "$P/locks"
+}
+healthy() {  # the fixture as a box where the dispatcher runs
+    rm -rf "$P" "$K/ESTOP" "$K/logs/gateway.log"
+    mkdir -p "$P/4242" "$P/4300"
+    printf 'kanban:\n  dispatch_in_gateway: true\n' > "$K/config.yaml"
+    printf 'python3\0-I\0-c\0%s\0gateway\0run\0' "$launcher" > "$P/4242/cmdline"
+    printf 'python3\0-I\0-c\0%s\0chat\0-q\0is hermes kanban daemon --force deprecated\0' "$launcher" > "$P/4300/cmdline"
+    printf 'PATH=/usr/bin\0HERMES_HOME=%s\0' "$K" > "$P/4242/environ"
+    opens 4242 5 "$K/kanban/other.lock" "$flock"
+    opens 4242 7 "$K/kanban/.dispatcher.lock" "$flock"
+}
+unlocked() {  # the same gateway without the dispatcher lock
+    rm -f "$P/4242/fd/7" "$P/4242/fdinfo/7"
+    sed -i "/:$lock_inode /d" "$P/locks"
+}
+logline() {  # logline <when> <level> <message>: a line of the gateway's log, <when> from now
+    printf '%s,000 %s gateway.run: %s\n' "$(date -d "$1" '+%F %T')" "$2" "$3" >> "$K/logs/gateway.log"
+}
+dispatcher() {
+    HERMES_HOME="$K" HERMES_CONFIG="$K/config.yaml" PROC_ROOT="$P" GATEWAY_PID="${GATEWAY_PID:-4242}" \
+        GATEWAY_STARTED="${GATEWAY_STARTED:-}" \
+        "$HERMES/scripts/kanban_dispatcher_check.sh" "$@" > "$T/kd.out" 2>&1
+}
+passes() {  # passes <description> <pattern> [option...]: exit 0 and one line
+    if dispatcher "${@:3}" && [ "$(wc -l < "$T/kd.out")" -eq 1 ]; then
+        expect "$1" "$2" "$T/kd.out"
+    else
+        fail "$1"; sed 's/^/        /' "$T/kd.out"
+    fi
+}
+fails() {  # fails <description> <pattern> [option...]
+    if dispatcher "${@:3}"; then
+        fail "$1"; sed 's/^/        /' "$T/kd.out"
+    else
+        expect "$1" "$2" "$T/kd.out"
+    fi
+}
+
+nothing_more='^kanban dispatcher: the gateway \(pid 4242\) holds the dispatcher lock$'
+healthy
+passes "a gateway holding the lock passes, in one line that says what was seen" "$nothing_more"
+HERMES_HOME="$K/profiles/life" HERMES_CONFIG='' PROC_ROOT="$P" GATEWAY_PID=4242 \
+    "$HERMES/scripts/kanban_dispatcher_check.sh" > "$T/kd-profile.out" 2>&1 \
+    && ok "run from a profile's shell it still reads the root home" \
+    || { fail "run from a profile's shell it still reads the root home"; sed 's/^/        /' "$T/kd-profile.out"; }
+printf 'model:\n  default: x\n' > "$K/config.yaml"
+passes "a config without the key means on, and says so" 'dispatch_in_gateway is not in the config'
+
+# The config is what the next start reads, so off there fails even while
+# the gateway that is up still holds the lock.
+printf 'kanban:\n  dispatch_in_gateway: false\n' > "$K/config.yaml"
+fails "off in the config fails" 'kanban\.dispatch_in_gateway is false'
+printf 'kanban: [\n' > "$K/config.yaml"
+fails "a config that does not parse fails" 'could not read the kanban settings'
+
+# Off by the environment, both ways it can get there. In the unit, it is
+# in the process's environment. Loaded by Hermes from its .env, it is
+# not, and the gateway's log is the one place that says so.
+healthy
+unlocked
+printf 'PATH=/usr/bin\0HERMES_KANBAN_DISPATCH_IN_GATEWAY=False\0' > "$P/4242/environ"
+fails "off by the gateway's environment names the variable" \
+    'started with HERMES_KANBAN_DISPATCH_IN_GATEWAY=false'
+for off in 0 no off; do
+    printf 'PATH=/usr/bin\0HERMES_KANBAN_DISPATCH_IN_GATEWAY=%s\0' "$off" > "$P/4242/environ"
+    fails "and so does the value $off" "started with HERMES_KANBAN_DISPATCH_IN_GATEWAY=$off,"
+done
+healthy
+printf 'PATH=/usr/bin\0HERMES_KANBAN_DISPATCH_IN_GATEWAY=1\0' > "$P/4242/environ"
+passes "the variable set to on is not a problem" "$nothing_more"
+healthy
+unlocked
+printf '%s\n' \
+    '2026-12-01 08:00:00,000 INFO gateway.run: kanban dispatcher: holding singleton dispatcher lock (/x)' \
+    '2026-12-02 09:00:00,123 INFO gateway.run: kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY env' \
+    > "$K/logs/gateway.log"
+fails "a gateway that does not hold the lock fails" \
+    'NOT running in the gateway \(pid 4242 does not hold .*/kanban/\.dispatcher\.lock\)'
+expect "and the gateway log's last word on it is shown" \
+    'starting it: 2026-12-02 09:00:00 kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY env$' "$T/kd.out"
+GATEWAY_STARTED='2026-12-02 08:59:30' fails "a line written since this gateway started is quoted as it is" \
+    'starting it: 2026-12-02 09:00:00 kanban dispatcher: disabled via'
+GATEWAY_STARTED='2026-12-03 10:00:00' fails "a line from an earlier start is marked as one" \
+    'starting it, before this start: 2026-12-02 09:00:00 kanban dispatcher: disabled via'
+# A restarted gateway serves the dashboard before it takes the lock.
+healthy
+unlocked
+( sleep 1; opens 4242 7 "$K/kanban/.dispatcher.lock" "$flock" ) &
+passes "a gateway that takes the lock a moment later passes when waited for" "$nothing_more" --wait 20
+wait
+passes "a wait written 08 is eight seconds" "$nothing_more" --wait 08
+fails "an option it does not know is refused" '^usage: ' --wait soon
+
+# The lock, exactly: this file, on a descriptor of the gateway's own, as
+# an exclusive flock. /proc/locks alone knows a lock by its inode number,
+# which a file on another filesystem can share.
+healthy
+unlocked
+opens 4242 7 "$K/kanban/.dispatcher.lock"
+fails "the lock file open and not locked fails" 'NOT running in the gateway'
+opens 4242 7 "$K/kanban/.dispatcher.lock" 'POSIX  ADVISORY  WRITE'
+fails "a lock on it that is not a flock fails" 'NOT running in the gateway'
+healthy
+unlocked
+opens 4242 7 "$K/kanban/.dispatcher.lock" 'FLOCK  ADVISORY  READ '
+fails "a shared flock on it fails" 'NOT running in the gateway'
+healthy
+unlocked
+printf '9: %s 4242 00:2f:%s 0 EOF\n' "$flock" "$lock_inode" >> "$P/locks"
+fails "a lock of the gateway's on another file with the same inode number fails" 'NOT running in the gateway'
+for other in 4999 42 42424; do
+    healthy
+    unlocked
+    opens "$other" 3 "$K/kanban/.dispatcher.lock" "$flock"
+    fails "the lock in the hands of pid $other fails" \
+        "pid $other holds the dispatcher lock, not the gateway \(pid 4242\)"
+done
+healthy
+unlocked
+printf '9: %s 4999 00:2f:%s 0 EOF\n' "$flock" "$lock_inode" >> "$P/locks"
+fails "a process is not named as the holder for an inode number alone" 'NOT running in the gateway'
+if grep -q 'pid 4999' "$T/kd.out"; then fail "and it is not named at all"; else ok "and it is not named at all"; fi
+healthy
+unlocked
+GATEWAY_PID=0 fails "no gateway fails" 'the gateway is not running'
+
+# The lock is not the loop: the gateway takes it before the loop starts
+# and keeps it when the loop's task dies. Its log, from the line where
+# it took the lock, has to show the loop starting and nothing against it.
+looping() {  # the fixture with the log of a loop that started two hours ago
+    healthy
+    logline '-2 hours' INFO 'kanban dispatcher: holding singleton dispatcher lock (/x)'
+    logline '-2 hours +5 seconds' INFO 'kanban dispatcher: embedded in gateway (interval=60.0s)'
+}
+died='Supervised task kanban_dispatcher_watcher died: AttributeError("no attribute strip")'
+stuck='kanban dispatcher stuck: ready queue non-empty for 6 consecutive ticks but 0 workers spawned.'
+looping
+passes "a loop the log shows starting is reported with the time it started" \
+    'lock; its log has the loop started at [0-9-]{10} [0-9:]{8}, no dead watcher since, and no stuck or failed tick in the last 10 minutes$'
+logline '-1 hour' ERROR "$died"
+fails "a task that died after taking the lock fails, with the line" \
+    'died and the log has no new start after it, so nothing dispatches: [0-9-]{10} [0-9:]{8} Supervised task kanban_dispatcher_watcher died: AttributeError'
+if grep -q 'loop started' "$T/kd.out"; then fail "and the loop is not called started"; else ok "and the loop is not called started"; fi
+logline '-59 minutes' INFO 'kanban dispatcher: holding singleton dispatcher lock (/x)'
+logline '-59 minutes +5 seconds' INFO 'kanban dispatcher: embedded in gateway (interval=60.0s)'
+passes "a task that was started again after it died passes" 'its log has the loop started at '
+healthy
+logline '-1 hour' ERROR "$died"
+fails "a death with the lock line rotated out of the log still fails" 'so nothing dispatches: .* died: AttributeError'
+healthy
+logline '-1 hour' INFO 'kanban dispatcher: holding singleton dispatcher lock (/x)'
+fails "a lock taken an hour ago with no loop after it fails" \
+    'the loop did not start: the gateway took the lock at [0-9-]{10} [0-9:]{8} and its log has no "embedded in gateway" line after it'
+GATEWAY_STARTED="$(date -d '-10 minutes' '+%F %T')" \
+    passes "unless that line is from before this gateway started" "$nothing_more"
+healthy
+logline 'now' INFO 'kanban dispatcher: holding singleton dispatcher lock (/x)'
+passes "a lock taken a moment ago is a loop about to start" \
+    'took the lock at [0-9-]{10} [0-9:]{8} and the loop has not logged its start yet$'
+( sleep 1; logline 'now' INFO 'kanban dispatcher: embedded in gateway (interval=60.0s)' ) &
+passes "and a wait lasts until the loop has started" 'its log has the loop started at ' --wait 20
+wait
+healthy
+logline '-1 hour' INFO 'kanban dispatcher [default]: spawned=1 reclaimed=0 crashed=0 timed_out=0 promoted=0 auto_blocked=0'
+passes "a log the lock line has rotated out of adds nothing" "$nothing_more"
+
+looping
+logline '-2 minutes' WARNING "$stuck"
+fails "a stuck warning in the last minutes fails, with the line" \
+    'reports the queue stuck: [0-9-]{10} [0-9:]{8} kanban dispatcher stuck: ready queue non-empty for 6'
+if grep -q 'no stuck or failed tick' "$T/kd.out"; then
+    fail "and the line above it does not say there was none"
+else
+    ok "and the line above it does not say there was none"
+fi
+logline '-1 minute' INFO 'kanban dispatcher [default]: spawned=1 reclaimed=0 crashed=0 timed_out=0 promoted=0 auto_blocked=0'
+passes "a tick that spawned after the warning ends it" 'its log has the loop started at '
+looping
+logline '-3 minutes' ERROR 'kanban dispatcher: tick failed on board default'
+logline '-2 minutes' ERROR 'kanban dispatcher: tick failed on board default'
+logline '-1 minute' ERROR 'kanban dispatcher: unexpected watcher error'
+fails "failed ticks in the last minutes fail, counted, with the last line" \
+    'failed ticks in the gateway.s log, 3 in the last 10 minutes, the last: [0-9-]{10} [0-9:]{8} kanban dispatcher: unexpected watcher error$'
+looping
+logline '-30 minutes' WARNING "$stuck"
+logline '-29 minutes' ERROR 'kanban dispatcher: tick failed on board default'
+passes "a warning and a failed tick of half an hour ago are history" 'its log has the loop started at '
+healthy
+logline '-5 minutes' ERROR 'kanban dispatcher: tick failed on board default'
+fails "a failed tick counts without the lock line too" 'failed ticks in the gateway.s log, 1 in the last 10 minutes'
+GATEWAY_STARTED="$(date -d '-1 minute' '+%F %T')" \
+    passes "but not one from before this gateway started" "$nothing_more"
+
+# With no pid named the script asks systemd. Here a stand-in answers:
+# no main process for the first second, as in the middle of a restart,
+# and a start three hours ago, which makes the lock line older than it.
+mkdir -p "$T/kd-bin"
+printf '#!/bin/bash\ncase "$*" in\n  *MainPID*) cat "%s" ;;\n  *ExecMainStartTimestamp*--timestamp=unix*) echo "@%s" ;;\nesac\n' \
+    "$T/kd-mainpid" "$(date -d '-3 hours' +%s)" > "$T/kd-bin/systemctl"
+chmod +x "$T/kd-bin/systemctl"
+healthy
+logline '-4 hours' INFO 'kanban dispatcher: holding singleton dispatcher lock (/x)'
+echo 0 > "$T/kd-mainpid"
+( sleep 1; echo 4242 > "$T/kd-mainpid" ) &
+if PATH="$T/kd-bin:$PATH" HERMES_HOME="$K" HERMES_CONFIG="$K/config.yaml" PROC_ROOT="$P" \
+        "$HERMES/scripts/kanban_dispatcher_check.sh" --wait 20 > "$T/kd.out" 2>&1; then
+    expect "a wait covers a gateway with no main process yet, and systemd's start time is used" \
+        "$nothing_more" "$T/kd.out"
+else
+    fail "a wait covers a gateway with no main process yet, and systemd's start time is used"
+    sed 's/^/        /' "$T/kd.out"
+fi
+wait
+
+healthy
+mkdir -p "$P/5000"
+printf 'python3\0-I\0-c\0%s\0kanban\0daemon\0--force\0' "$launcher" > "$P/5000/cmdline"
+fails "a standalone daemon beside the gateway fails, with its pid" \
+    'standalone .hermes kanban daemon. is running \(pid 5000\).*kill 5000'
+printf 'python3\0-I\0-c\0%s\0kanban\0--board\0house\0daemon\0--force\0' "$launcher" > "$P/5000/cmdline"
+fails "a standalone daemon on a named board is seen too" 'is running \(pid 5000\)'
+printf 'python3\0-I\0-c\0%s\0kanban\0--board=house\0daemon\0--interval\0005\0--force\0' "$launcher" > "$P/5000/cmdline"
+fails "and with the board written --board=NAME" 'is running \(pid 5000\)'
+printf 'python3\0-I\0-c\0%s\0kanban\0daemon\0--forc\0' "$launcher" > "$P/5000/cmdline"
+fails "a shortened --force is still --force" 'is running \(pid 5000\)'
+# Without --force the command prints its notice and is gone in two
+# seconds, having dispatched nothing.
+printf 'python3\0-I\0-c\0%s\0kanban\0daemon\0--interval\00060\0' "$launcher" > "$P/5000/cmdline"
+passes "a daemon command without --force is on its way out, not a daemon" "$nothing_more"
+printf 'python3\0-I\0-c\0%s\0kanban\0watch\0--force\0' "$launcher" > "$P/5000/cmdline"
+passes "another kanban command is not a daemon" "$nothing_more"
+printf 'vi\0kanban\0daemon\0--force\0' > "$P/5000/cmdline"
+passes "nor is a command that is not hermes" "$nothing_more"
+
+# Running, and starting nothing: a list that names nobody claims no
+# task, and `hermes pause` or a spawn cap of zero holds every new one
+# back.
+healthy
+printf 'kanban:\n  dispatch_in_gateway: true\n  dispatch_profiles:\n' > "$K/config.yaml"
+fails "dispatch_profiles that names nobody fails" 'dispatch_profiles is set .* names no profile'
+printf 'kanban:\n  dispatch_in_gateway: true\n  dispatch_profiles: [default, life]\n' > "$K/config.yaml"
+passes "dispatch_profiles that names agents is reported" 'claims tasks only for default,life '
+printf 'kanban:\n  dispatch_in_gateway: true\n  max_spawn: 0\n' > "$K/config.yaml"
+passes "a spawn cap of zero is reported, not failed" 'kanban\.max_spawn is 0, so no task starts'
+printf 'kanban:\n  dispatch_in_gateway: true\n  max_spawn: 3\n' > "$K/config.yaml"
+passes "and a cap that lets tasks start is not mentioned" "$nothing_more"
+healthy
+: > "$K/ESTOP"
+passes "a paused Hermes is reported, not failed" 'PAUSED by .hermes pause.'
+
+echo "== service_health.sh"
+# The heartbeat script whole, on the fixture above. Every command it
+# asks about the box is replaced by one that answers "fine", so what is
+# left to decide the outcome is the dispatcher check.
+B="$T/health-bin"
+mkdir -p "$B"
+stand_in() {  # stand_in <name> <body>
+    printf '#!/bin/bash\n%s\n' "$2" > "$B/$1"
+    chmod +x "$B/$1"
+}
+# Written out by cat in one piece: the script reads it through `grep -q`
+# under pipefail, and a stand-in still writing when grep has its match
+# and leaves would be killed and read as a container that is down.
+printf '%s Up 2 hours\n' batesste-firefly-iii-core batesste-firefly-iii-db batesste-firefly-iii-importer \
+    > "$B/containers"
+stand_in docker 'cat "$(dirname "$0")/containers"'
+stand_in systemctl 'case "$*" in *NRestarts*) echo 0 ;; esac'
+stand_in curl 'printf 200'
+stand_in df 'printf "Use%%\n 10%%\n"'
+stand_in hermes 'exit 0'
+stand_in lemonade_health.sh 'exit 0'
+stand_in fallback_check.sh 'echo "fallback chain: fine"'
+health() {
+    printf 'kanban:\n  dispatch_in_gateway: %s\nmcp_servers:\n  one: {}\n' "$1" > "$K/config.yaml"
+    PATH="$B:$PATH" HERMES_HOME="$K" HERMES_CONFIG="$K/config.yaml" PROC_ROOT="$P" GATEWAY_PID=4242 \
+        LEMONADE_HEALTH="$B/lemonade_health.sh" FALLBACK_CHECK="$B/fallback_check.sh" \
+        "$HERMES/scripts/service_health.sh" > "$T/health.out" 2>&1
+}
+healthy
+if health true; then
+    expect "the heartbeat passes on a box where everything answers" '^HEARTBEAT_OK$' "$T/health.out"
+    expect "and the dispatcher check is one of its lines" \
+        '^\[PASS\] kanban dispatcher: the gateway \(pid 4242\) holds the dispatcher lock$' "$T/health.out"
+else
+    fail "the heartbeat passes on a box where everything answers"; sed 's/^/        /' "$T/health.out"
+fi
+if health false; then
+    fail "a dispatcher problem fails the heartbeat"; sed 's/^/        /' "$T/health.out"
+else
+    expect "a dispatcher problem fails the heartbeat" \
+        '^\[FAIL\] kanban dispatcher: kanban\.dispatch_in_gateway is false' "$T/health.out"
+    expect "and it is the only failure counted" '^Service health: FAIL \(1 issues\)$' "$T/health.out"
+fi
+# The heartbeat can land in the half minute a restarted gateway takes
+# to reach the dispatcher.
+healthy
+unlocked
+( sleep 1; opens 4242 7 "$K/kanban/.dispatcher.lock" "$flock" ) &
+if health true; then
+    expect "the heartbeat waits for a gateway that is still starting" '^HEARTBEAT_OK$' "$T/health.out"
+else
+    fail "the heartbeat waits for a gateway that is still starting"; sed 's/^/        /' "$T/health.out"
+fi
+wait
+
+echo "== deploy.sh, the kanban dispatcher"
+# deploy.sh needs an installed Hermes and does not run here. Its two
+# calls of the check are cut out of it and run as they stand, against a
+# check that says how it was called and fails when told to.
+D="$T/deploy-cut"
+mkdir -p "$D/scripts"
+printf '#!/bin/bash\necho "kanban dispatcher: called with [$*]"\nexit "${CHECK_EXIT:-0}"\n' \
+    > "$D/scripts/kanban_dispatcher_check.sh"
+chmod +x "$D/scripts/kanban_dispatcher_check.sh"
+verify() {  # verify <RESTART> <the check's exit code>: the verify phase's call, then the STATUS it leaves
+    { printf 'set -euo pipefail\nSCRIPT_DIR=%q RESTART=%s STATUS=0\n' "$D" "$1"
+      sed -n '/^dispatcher_wait=()$/,/^fi$/p' "$HERMES/deploy.sh"
+      printf 'echo "STATUS=${STATUS}"\n'; } > "$D/verify.sh"
+    CHECK_EXIT="$2" bash "$D/verify.sh" > "$T/dv.out" 2>&1 || true
+}
+verify true 0
+expect "after a restart the deploy gives the dispatcher 90 seconds" '^    kanban dispatcher: called with \[--wait 90\]$' "$T/dv.out"
+expect "and a passing check leaves the deploy's status alone" '^STATUS=0$' "$T/dv.out"
+verify false 0
+expect "with --no-restart it does not wait" '^    kanban dispatcher: called with \[\]$' "$T/dv.out"
+verify true 1
+expect "a failing check fails the deploy" '^STATUS=1$' "$T/dv.out"
+{ printf 'set -euo pipefail\nSCRIPT_DIR=%q\n' "$D"
+  sed -n '/==> Kanban dispatcher, as it is now/,/==> Dry run complete/p' "$HERMES/deploy.sh"; } > "$D/dry-run.sh"
+CHECK_EXIT=1 bash "$D/dry-run.sh" > "$T/dd.out" 2>&1 || true
+expect "the dry run shows the dispatcher as it is" '^    kanban dispatcher: called with \[\]$' "$T/dd.out"
+expect "and goes on to its end when the check fails" '^==> Dry run complete' "$T/dd.out"
 
 echo
 if [ "$FAILED" -ne 0 ]; then echo "tests: FAILED"; exit 1; fi

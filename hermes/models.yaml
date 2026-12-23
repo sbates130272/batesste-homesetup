@@ -262,7 +262,7 @@ delegation:
         - name: life
           description: "General chat and web lookups for everyday personal questions. Not finances, the calendar, Home Assistant or the morning briefing."
 
-# Both keys name a profile, and a name that no longer exists fails soft
+# Two keys name a profile, and a name that no longer exists fails soft
 # in two different ways: orchestrator_profile silently falls back to the
 # active profile, while default_assignee resolves to None and leaves
 # tasks unassigned -- and a task whose assignee is a missing profile is
@@ -271,6 +271,17 @@ delegation:
 kanban:
   orchestrator_profile: default
   default_assignee: default
+  # The dispatcher is the loop that starts a worker for every ready task.
+  # It runs inside the gateway, one for the board all the agents share,
+  # so nothing else has to be started and no agent needs its own. On is
+  # Hermes' default; it is written here so that an apply puts it back
+  # after anything sets it to false, which only the creation of a task
+  # warns about: the gateway logs one line at its next start, stays
+  # active, and tasks sit in `ready`. `hermes kanban daemon`
+  # is the old standalone form of the same loop and is deprecated; run
+  # beside the gateway it is a second dispatcher racing this one for
+  # claims. scripts/kanban_dispatcher_check.sh tells whether it runs.
+  dispatch_in_gateway: true
 
 # Every side-call goes to the main model: `provider: auto` with an empty
 # model is how Hermes spells that.

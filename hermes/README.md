@@ -392,6 +392,75 @@ How the dashboard reaches the tailnet, and why nginx was in that path
 twice and is in it no longer, is in
 [Appendix A](#appendix-a--the-dashboard-and-port-9119).
 
+### The kanban dispatcher is in the gateway too
+
+The dispatcher is the loop that starts a worker for each `ready` kanban
+task. It is not a service of its own: the gateway runs it, one tick a
+minute, over the one board (`~/.hermes/kanban.db`) that the default agent
+and the three profiles share. One dispatcher serves all four, and there
+is nothing to start. `kanban.dispatch_in_gateway` is the switch. It is on
+by default, and [`models.yaml`](./models.yaml) declares it so that an
+apply turns it back on.
+
+**There is no daemon to start.** `hermes kanban daemon` is the standalone
+form of that loop, from before the gateway had one, and it is deprecated.
+Run as it stands it prints a notice and exits without dispatching
+anything. Run with `--force` it is a second dispatcher racing the
+gateway's for claims. A task that sits in `ready` is waiting for the next
+tick, a minute at most; `hermes kanban dispatch` runs one pass by hand
+for a task that cannot wait.
+
+No Hermes command reports whether the loop is alive, and a gateway with
+it off is `active` and serves the dashboard like any other. Two things
+show it from outside:
+
+```bash
+./scripts/kanban_dispatcher_check.sh
+grep 'kanban dispatcher' ~/.hermes/logs/gateway.log | tail -5
+```
+
+[`scripts/kanban_dispatcher_check.sh`](./scripts/kanban_dispatcher_check.sh)
+looks at two things. The first is the lock a dispatching gateway takes on
+`~/.hermes/kanban/.dispatcher.lock` before its first tick and keeps: the
+gateway's main process has to hold it, on one of its own open files, as
+the kernel shows under `/proc/<pid>/fdinfo`. The lock is not the loop,
+though. The gateway takes it before the loop starts and keeps it when the
+loop's task dies. So the second is the gateway's log, from the line where
+it took the lock: the loop has to have logged its start, its task must
+not have died since, and the last ten minutes must have no failed tick
+and no `kanban dispatcher stuck` warning that a later spawn has not
+ended. The passing line says what was seen, with the time the loop
+started. Once the lock line has rotated out of the log, at 5 MB, the
+passing line reports the lock and nothing more.
+
+It also fails when the config or `HERMES_KANBAN_DISPATCH_IN_GATEWAY=0` in
+the gateway's environment turns the dispatcher off, when
+`kanban.dispatch_profiles` is set and names nobody, and when a
+`hermes kanban daemon --force` is running beside the gateway, which it
+names by process id. A `hermes pause` and a `kanban.max_spawn` of 0 hold
+every new task back; it reports them on the passing line. It starts and
+stops nothing. `deploy.sh` calls it after its restart and
+`service_health.sh` on every heartbeat, both with a `--wait` that covers
+the half minute a restarted gateway takes to reach the dispatcher.
+
+One failure can come from a healthy dispatcher. Hermes logs the stuck
+warning whenever a ready task has waited six ticks and none was started,
+and a full board does that too: eight running tasks is the cap it works
+out for this box, and a ninth that waits behind them is reported stuck
+until one of them ends.
+
+The log has `embedded in gateway (interval=60.0s)` once for every start
+of the loop and a `spawned=` line for every tick that started a task. A
+tick with nothing to do logs nothing, so a quiet log does not mean a
+stopped dispatcher.
+
+The other two keys in that block decide who gets work that names nobody.
+`orchestrator_profile` is the agent that keeps the parent task once the
+decomposer has split it into children. `default_assignee` is the agent
+given a child the decomposer cannot place, and the one the dispatcher
+gives a `ready` task that has no assignee, which it would otherwise skip
+on every tick. Both are `default`.
+
 ## Front ends
 
 Two, and they are the same server: the dashboard at
@@ -917,9 +986,9 @@ carrying its own copy, so it cannot drift from the routing table.
 
 [`scripts/service_health.sh`](./scripts/service_health.sh) wraps that
 with the containers, the system units, the gateway unit, the dashboard
-port and a connection test of every MCP server. It treats a high restart
-count as a failure, because a restart-looping unit reports `active` on
-every sample (Appendix B).
+port, the kanban dispatcher and a connection test of every MCP server.
+It treats a high restart count as a failure, because a restart-looping
+unit reports `active` on every sample (Appendix B).
 
 [`scripts/fallback_check.sh`](./scripts/fallback_check.sh) asserts the
 fallback chain is present **and** every entry resolves. `hermes fallback
@@ -929,6 +998,10 @@ have passed it. The non-empty assert is what catches that case; the
 `hermes fallback check` call catches a stale key or a model the endpoint
 does not serve. Static mode only, so it costs no GTT. `service_health.sh`
 and `deploy.sh` both call it.
+
+[`scripts/kanban_dispatcher_check.sh`](./scripts/kanban_dispatcher_check.sh)
+is described with
+[the dispatcher](#the-kanban-dispatcher-is-in-the-gateway-too).
 
 ```bash
 ./scripts/service_health.sh        # prints HEARTBEAT_OK on success

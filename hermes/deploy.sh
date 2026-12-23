@@ -311,6 +311,10 @@ if $DRY_RUN; then
     # plugin is not: it has to be installed by hand with the command shown.
     echo "==> Plugins, as they are now..."
     check_plugins || true
+    # The same for the kanban dispatcher: the gateway that is up now,
+    # against the config before the apply above. Read-only.
+    echo "==> Kanban dispatcher, as it is now..."
+    "${SCRIPT_DIR}/scripts/kanban_dispatcher_check.sh" | sed 's/^/    /' || true
     echo "==> Dry run complete. Nothing was written."
     exit 0
 fi
@@ -397,6 +401,21 @@ fi
 # display name that is not agents.yaml's fails here; a look changed in an
 # app is only noted.
 if ! "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" --check | sed 's/^/    /'; then
+    STATUS=1
+fi
+
+# The kanban dispatcher runs inside the gateway (models.yaml, kanban),
+# and a gateway with it switched off is active and serves the dashboard
+# like any other, while every task waits in `ready`. Nothing is started
+# for this: `hermes kanban daemon` is the deprecated standalone form, and
+# one found running beside the gateway fails the deploy, because the two
+# race for claims and only its owner can say whether to stop it. The
+# wait is for a gateway restarted above, which answers on 9119 before it
+# starts the dispatcher.
+dispatcher_wait=()
+if $RESTART; then dispatcher_wait=(--wait 90); fi
+if ! "${SCRIPT_DIR}/scripts/kanban_dispatcher_check.sh" ${dispatcher_wait[@]+"${dispatcher_wait[@]}"} \
+        | sed 's/^/    /'; then
     STATUS=1
 fi
 

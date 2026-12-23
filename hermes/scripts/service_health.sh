@@ -14,6 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEMONADE_HEALTH="${LEMONADE_HEALTH:-$SCRIPT_DIR/lemonade_health.sh}"
 FALLBACK_CHECK="${FALLBACK_CHECK:-$SCRIPT_DIR/fallback_check.sh}"
+DISPATCHER_CHECK="${DISPATCHER_CHECK:-$SCRIPT_DIR/kanban_dispatcher_check.sh}"
 FAILURES=0
 
 fail() { echo "[FAIL] $*"; FAILURES=$((FAILURES + 1)); }
@@ -67,6 +68,23 @@ check_dashboard() {
     echo "[PASS] dashboard answers on 127.0.0.1:9119 (served by hermes-gateway)"
   else
     fail "dashboard on 127.0.0.1:9119 returned HTTP ${code:-000}"
+  fi
+}
+
+# An active gateway is not a dispatching one, and between deploys this is
+# what would notice a `hermes kanban daemon` started by hand beside it.
+# The wait is for a gateway caught in the middle of a restart, which
+# takes half a minute to reach the dispatcher; it costs nothing on a box
+# where the dispatcher runs.
+check_kanban_dispatcher() {
+  if [ -x "$DISPATCHER_CHECK" ]; then
+    if out=$(bash "$DISPATCHER_CHECK" --wait 60 2>&1); then
+      echo "[PASS] $out"
+    else
+      fail "$out"
+    fi
+  else
+    fail "kanban dispatcher check script not found: $DISPATCHER_CHECK"
   fi
 }
 
@@ -142,6 +160,7 @@ check_systemd "homebridge"
 
 check_user_systemd "hermes-gateway"
 check_dashboard
+check_kanban_dispatcher
 
 check_disk
 check_lemonade
