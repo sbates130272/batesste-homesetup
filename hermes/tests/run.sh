@@ -1834,14 +1834,11 @@ stand_in() {  # stand_in <name> <body>
     printf '#!/bin/bash\n%s\n' "$2" > "$B/$1"
     chmod +x "$B/$1"
 }
-# Written out by cat in one piece: the script reads it through `grep -q`
-# under pipefail, and a stand-in still writing when grep has its match
-# and leaves would be killed and read as a container that is down.
-printf '%s Up 2 hours\n' batesste-firefly-iii-core batesste-firefly-iii-db batesste-firefly-iii-importer \
-    > "$B/containers"
-stand_in docker 'cat "$(dirname "$0")/containers"'
+# Firefly III runs on the host, and its old containers are stopped: a
+# script that still asked Docker about them would fail here.
+stand_in docker 'echo "[FAIL] docker was asked: $*"; exit 1'
 stand_in systemctl 'case "$*" in *NRestarts*) echo 0 ;; esac'
-stand_in curl 'printf 200'
+stand_in curl 'case "$*" in *127.0.0.1:1080/health*) printf %s "${FIREFLY_CODE:-200}" ;; *) printf 200 ;; esac'
 stand_in df 'printf "Use%%\n 10%%\n"'
 stand_in hermes 'exit 0'
 stand_in lemonade_health.sh 'exit 0'
@@ -1865,6 +1862,24 @@ if health false; then
 else
     expect "a dispatcher problem fails the heartbeat" \
         '^\[FAIL\] kanban dispatcher: kanban\.dispatch_in_gateway is false' "$T/health.out"
+    expect "and it is the only failure counted" '^Service health: FAIL \(1 issues\)$' "$T/health.out"
+fi
+if health true; then
+    expect "Firefly III is asked for its health on the host" \
+        '^\[PASS\] Firefly III answers on 127\.0\.0\.1:1080 ' "$T/health.out"
+    if grep -q 'docker was asked' "$T/health.out"; then
+        fail "and Docker is not asked about its stopped containers"; sed 's/^/        /' "$T/health.out"
+    else
+        ok "and Docker is not asked about its stopped containers"
+    fi
+else
+    fail "Firefly III is asked for its health on the host"; sed 's/^/        /' "$T/health.out"
+fi
+if FIREFLY_CODE=502 health true; then
+    fail "a Firefly III that does not answer fails the heartbeat"; sed 's/^/        /' "$T/health.out"
+else
+    expect "a Firefly III that does not answer fails the heartbeat" \
+        '^\[FAIL\] Firefly III on 127\.0\.0\.1:1080 returned HTTP 502 ' "$T/health.out"
     expect "and it is the only failure counted" '^Service health: FAIL \(1 issues\)$' "$T/health.out"
 fi
 # The heartbeat can land in the half minute a restarted gateway takes

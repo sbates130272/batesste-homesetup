@@ -1113,8 +1113,11 @@ the list of models it expects out of `~/.hermes/config.yaml` rather than
 carrying its own copy, so it cannot drift from the routing table.
 
 [`scripts/service_health.sh`](./scripts/service_health.sh) wraps that
-with the containers, the system units, the gateway unit, the dashboard
-port, the kanban dispatcher and a connection test of every MCP server.
+with the health address of Firefly III, the system units, the gateway
+unit, the dashboard port, the kanban dispatcher and a connection test of
+every MCP server. Firefly III runs on the host since 2026-12-20, so the
+check is one request that nginx, PHP-FPM and MariaDB must all work to
+answer, not a look at its three stopped containers.
 It treats a high restart count as a failure, because a restart-looping
 unit reports `active` on every sample (Appendix B).
 

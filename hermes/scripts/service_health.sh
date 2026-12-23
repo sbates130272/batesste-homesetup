@@ -19,12 +19,17 @@ FAILURES=0
 
 fail() { echo "[FAIL] $*"; FAILURES=$((FAILURES + 1)); }
 
-check_container() {
-  local name="$1"
-  if docker ps --format '{{.Names}} {{.Status}}' | grep -q "^${name} .*Up"; then
-    echo "[PASS] container ${name} is Up"
+# Firefly III left Docker for the host on 2026-12-20: nginx, PHP-FPM and
+# MariaDB, with the three old containers kept but stopped. Its /health
+# counts the users before it answers, so a 200 means all three work.
+check_firefly() {
+  local code
+  code=$(curl -s --noproxy '*' -m 10 -o /dev/null -w '%{http_code}' \
+    http://127.0.0.1:1080/health 2>/dev/null) || true
+  if [ "$code" = "200" ]; then
+    echo "[PASS] Firefly III answers on 127.0.0.1:1080 (nginx, PHP-FPM and MariaDB on the host)"
   else
-    fail "container ${name} not running"
+    fail "Firefly III on 127.0.0.1:1080 returned HTTP ${code:-000} (systemctl status nginx 'php*-fpm' mariadb)"
   fi
 }
 
@@ -150,9 +155,7 @@ print(" ".join((yaml.safe_load(open(sys.argv[1])) or {}).get("mcp_servers") or {
   done
 }
 
-check_container "batesste-firefly-iii-core"
-check_container "batesste-firefly-iii-db"
-check_container "batesste-firefly-iii-importer"
+check_firefly
 
 check_systemd "grafana-server"
 check_systemd "prometheus"
