@@ -41,3 +41,7 @@ plugins:
   enabled:
     - google
     - qqbot
+sessions:
+  auto_prune: true
+  retention_days: 90
+  vacuum_after_prune: true

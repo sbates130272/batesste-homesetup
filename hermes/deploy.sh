@@ -9,9 +9,10 @@
 # `hermes update` rewrites config.yaml and regenerates the systemd units.
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
-# the model routing, the MCP servers, the gateway's listeners, the plugins
-# each agent needs, what each agent is for and is called, the credential
-# sync, the health scripts, and the dashboard's tailscale serve entry.
+# the model routing, the MCP servers, the gateway's listeners, that old
+# sessions are not deleted, the plugins each agent needs, what each agent
+# is for and is called, the credential sync, the health scripts, and the
+# dashboard's tailscale serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -34,8 +35,8 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
-computer-use, approval, voice and gateway overlays, the plugins each agent
-needs from plugins.yaml, the agents' descriptions and names from
+computer-use, approval, voice, gateway and sessions overlays, the plugins
+each agent needs from plugins.yaml, the agents' descriptions and names from
 agents.yaml, the credential sync, the health scripts, and the dashboard's
 tailscale serve entry.
 

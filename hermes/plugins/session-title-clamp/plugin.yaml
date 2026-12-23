@@ -1,8 +1,8 @@
 name: session-title-clamp
-description: Clamps session titles to 3 words, lowercase with hyphens
+description: Shortens a long model-written session title to 5 words and 40 characters
 author: Stephen Bates
-version: 1.0.0
+version: 2.0.0
 platforms: [cli, gateway]
 tools: []
-provides_hooks: [on_session_start]
+provides_hooks: [post_auxiliary_call]
 entry: main.py:register

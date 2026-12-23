@@ -91,6 +91,42 @@ backups=$(find "$T/backups/config" -name 'config.yaml.deploy.*' | wc -l)
 [ -z "$(find "$T" -maxdepth 1 -name 'config.yaml.bak*')" ] \
     && ok "no backup beside the config" || fail "no backup beside the config"
 
+# sessions.yaml: delete-by-age goes off and stays off, and the apply
+# writes no other sessions key. auto_archive is the one the dashboard's
+# "Archive after" control writes; an apply that carried it would undo
+# that control on every deploy.
+python3 - "$T/config.yaml" "$HERE/config.fixture.yaml" "$HERMES/sessions.yaml" "$T/pruning.yaml" \
+    <<'PY' > "$T/sessions.out" 2>&1 || true
+import sys, yaml
+after, before, declared = (yaml.safe_load(open(p)) for p in sys.argv[1:4])
+rest = lambda c: {k: v for k, v in c["sessions"].items() if k != "auto_prune"}
+checks = {
+    "sessions.yaml declares auto_prune false and no other key":
+        declared == {"sessions": {"auto_prune": False}},
+    "delete-by-age, on in the fixture, is switched off":
+        before["sessions"]["auto_prune"] is True and after["sessions"]["auto_prune"] is False,
+    "the other sessions keys are left as they were": bool(rest(before)) and rest(after) == rest(before),
+    "auto_archive is not written": "auto_archive" not in after["sessions"],
+}
+for name, passed in checks.items():
+    print(("ok    " if passed else "FAIL  ") + name)
+# The applied config with the key flipped back, for the dry run below.
+after["sessions"]["auto_prune"] = True
+yaml.safe_dump(after, open(sys.argv[4], "w"), sort_keys=False)
+PY
+cat "$T/sessions.out"
+grep -q '^FAIL\|Traceback' "$T/sessions.out" && FAILED=1
+[ -s "$T/sessions.out" ] || fail "sessions assertions ran"
+"$HERMES/apply-model-config.py" --config "$T/pruning.yaml" --profiles "$T/profiles" --dry-run \
+    > "$T/pruning.out" 2>&1 || true
+changed="$(grep -E '^[-+] ' "$T/pruning.out" | tr -s ' ' | sort | tr '\n' '|' || true)"
+if [ "$changed" = "+ auto_prune: false|- auto_prune: true|" ]; then
+    ok "switched back on, a dry run shows that one key going back and no other line"
+else
+    fail "switched back on, a dry run shows that one key going back and no other line"
+    sed 's/^/        /' "$T/pruning.out"
+fi
+
 # A live config caught empty (Hermes mid-rewrite, a crash) or broken must
 # be left exactly as found: merging into nothing would write back a file
 # holding this repo's keys and none of Hermes' own.
@@ -161,113 +197,302 @@ for shape in 'plugins: abc\n' 'plugins:\n  enabled: {a: 1}\n' 'plugins:\n  enabl
 done
 
 echo "== session-title-clamp"
-# The plugin's one pure function, with the LLM call stubbed out. HOME is
-# the scratch directory so nothing under ~/.hermes is read or written.
+# The plugin against scratch agent homes, each with a state.db of its
+# own. Nothing calls a model. `hermes sessions rename` is a stand-in that
+# keeps Hermes' two rules: a rename is stored as a user title, and a
+# title another session holds is refused. HOME is the scratch directory
+# so nothing under ~/.hermes is read or written.
 HOME="$T" python3 -B - "$HERMES/plugins/session-title-clamp/main.py" <<'PY' > "$T/clamp.out" 2>&1 || true
-import importlib.util, sys, types
-sys.modules.setdefault("requests", types.ModuleType("requests"))
+import contextvars, importlib.util, json, os, pathlib, sqlite3, sys, types
 spec = importlib.util.spec_from_file_location("clamp", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
-long_words = "infrastructure reconciliation troubleshooting"
-cases = {
-    "three long words": long_words,
-    "short words": "zot retention policy",
-    "one very long word": "x" * 60,
-    "llm gave nothing": None,
-    "llm answered with a bullet": "- zot retention policy",
-}
-results = {}
-for name, answer in cases.items():
-    m.get_llm_title = lambda title, home=None, answer=answer: answer
-    results[name] = m.clamp_title("Can you take a look at the " + long_words + " problem")
+
+def report(checks):
+    for name, passed in checks.items():
+        print(("ok    " if passed else "FAIL  ") + name)
+
+# The cut, on its own.
+LONG = "Review the repository code and explain the deploy"
+MODEL_TITLES = [
+    LONG,
+    "Debug the gateway restart loop after the update",
+    "Check gateway, bridge, relay, and the voice line",
+    "Summarize quarterly results, risks & next steps",
+    "Reconcile household budget spreadsheets quarterly",
+    "Default models on lemonade server nodes",
+]
+FITS = ["Postgres connection pool exhaustion", "Fix login button on mobile",
+        "Fix login button on mobile #2", "Friendly greeting"]
+NAMED_SMALL = ["to", "the", "and", "of", "for", "in", "a", "with"]
+
+def whole_words(short, title):
+    """short is the first words of title, the last one whole."""
+    got, was = short.split(), title.split()
+    return (got[:-1] == was[:len(got) - 1] and was[len(got) - 1].startswith(got[-1])
+            and not was[len(got) - 1][len(got[-1]):].strip(m.PUNCTUATION))
+
+cuts = {t: m.shorten(t) for t in MODEL_TITLES}
+dangling = {w: m.shorten(f"Alpha beta gamma delta {w} epsilon zeta") for w in NAMED_SMALL}
+report({
+    "the limits are 5 words and 40 characters": (m.MAX_WORDS, m.MAX_CHARS) == (5, 40),
+    "a title within both limits is one to leave alone": all(m.fits(t) for t in FITS),
+    "one over either limit is not": not any(m.fits(t) for t in MODEL_TITLES),
+    "a long title is cut to whole words from its start":
+        all(c and whole_words(c, t) for t, c in cuts.items()),
+    "the cut is within both limits":
+        all(c and len(c) <= 40 and len(c.split()) <= 5 for c in cuts.values()),
+    "the cut keeps Hermes' own words and capitals, with spaces":
+        cuts[LONG] == "Review the repository code",
+    "no small word is left dangling at the end":
+        all(c == "Alpha beta gamma delta" for c in dangling.values())
+        and m.shorten("Alpha beta gamma of the delta epsilon") == "Alpha beta gamma",
+    "no punctuation is left at the end":
+        cuts[MODEL_TITLES[2]] == "Check gateway, bridge, relay"
+        and cuts[MODEL_TITLES[3]] == "Summarize quarterly results, risks",
+    "a title that starts with a dash is cut to one that does not":
+        m.shorten("- Plan weekly meal prep for the whole month") == "Plan weekly meal prep",
+    "a title with no clean cut is not cut at all":
+        m.shorten("Fix /home/someone/projects/app/config/settings.yaml parse error") is None
+        and m.shorten("x" * 60) is None
+        and m.shorten("- Fix /home/someone/projects/app/config/settings.yaml parse error") is None,
+})
 
 # Every agent has its own home, and Hermes says which one a call is for.
-# The hook has to ask, and act on that home, not on ~/.hermes.
-import pathlib
-root = pathlib.Path("/srv/hermes-home")
-fake = types.ModuleType("hermes_constants")
-fake.get_hermes_home = lambda: root / "profiles" / "coder"
-sys.modules["hermes_constants"] = fake
-in_profile = m.hermes_home()
-fake.get_hermes_home = lambda: root
-in_default = m.hermes_home()
-checks = {
-    "the hook asks Hermes which agent's home it is in":
-        in_profile == root / "profiles" / "coder" and in_default == root,
-    "a profile's sessions are renamed with -p <name>":
-        m.profile_args(in_profile) == ["-p", "coder"],
-    "the default agent's are renamed with -p default, never a bare hermes":
-        m.profile_args(in_default) == ["-p", "default"],
-    "each agent keeps its own record of clamped sessions":
-        m.clamped_sessions(in_profile) is not m.clamped_sessions(in_default),
-}
-for name, passed in checks.items():
-    print(("ok    " if passed else "FAIL  ") + name)
-
-# The whole hook, against a scratch profile home: a session with a long
-# title in that profile's own state.db, the rename command captured.
-import json, os, sqlite3
-home = pathlib.Path(os.environ["HOME"]) / "fleet" / "profiles" / "coder"
-(home / "logs").mkdir(parents=True)
-db = sqlite3.connect(home / "state.db")
-db.execute("create table sessions (id text primary key, title text)")
-db.execute("insert into sessions values ('s1', 'Review the repository code and explain the deploy')")
-db.commit(); db.close()
-# Hermes keeps the home in a context-local, and so does this stand-in: a
-# thread started with threading.Thread begins in a fresh context and sees
-# the default agent's home, exactly as it would in the gateway. A hook
-# that asked for the home from inside its worker would get the wrong one.
-import contextvars
+# The hook has to ask, and act on that home, not on ~/.hermes. Hermes
+# keeps the home in a context-local, and so does this stand-in: a thread
+# started with threading.Thread begins in a fresh context and sees the
+# default agent's home, exactly as it would in the gateway. A hook that
+# asked for the home from inside its worker would get the wrong one.
+root = pathlib.Path(os.environ["HOME"]) / "fleet"
+coder = root / "profiles" / "coder"
 bound = contextvars.ContextVar("hermes_home", default=root)
+fake = types.ModuleType("hermes_constants")
 fake.get_hermes_home = lambda: bound.get()
+sys.modules["hermes_constants"] = fake
 
-def start_as(agent_home, **kw):
-    ctx = contextvars.copy_context()
-    ctx.run(bound.set, agent_home)
-    ctx.run(m.on_session_start, **kw)
+PLACEHOLDER = "Can you take a look at why the deploy keeps…"
+EXCLUDED = ["cron", "subagent", "api_server", "webhook", "kanban", "acp", "oneshot", "tool"]
 
-ran, llm_homes = [], []
-m.subprocess.run = lambda cmd, **kw: (ran.append(cmd), types.SimpleNamespace(returncode=0))[1]
-m.time.sleep = lambda s: None
-m.get_llm_title = lambda title, home=None: (llm_homes.append(home), "repository deploy review")[1]
+def make_home(home, rows):
+    (home / "logs").mkdir(parents=True)
+    db = sqlite3.connect(home / "state.db")
+    db.execute("create table sessions (id text primary key, source text not null,"
+               " title text, title_source text)")
+    db.execute("create unique index idx_sessions_title_unique on sessions(title)"
+               " where title is not null")
+    db.executemany("insert into sessions values (?, ?, ?, ?)", rows)
+    db.commit(); db.close()
+
+make_home(coder, [
+    ("fits", "local", FITS[0], "llm"),
+    ("long", "local", LONG, "llm"),
+    ("slow", "local", PLACEHOLDER, "derived"),
+    ("stuck", "local", "hi there…", "derived"),
+    ("untitled", "local", None, None),
+    ("typed", "local", "A name the owner typed in by hand for this chat", "user"),
+    ("unsourced", "local", "A title from before Hermes recorded where one came from", None),
+    ("holder", "local", "Debug the gateway restart loop", "llm"),
+    ("clash", "local", MODEL_TITLES[1], "llm"),
+    ("clash-again", "local", "Debug the gateway restart loop and the stale socket", "llm"),
+    ("tight-holder", "local", "Reconcile household budget spreadsheets", "user"),
+    ("tight", "local", MODEL_TITLES[4], "llm"),
+    ("no-cut", "local", "Fix /home/someone/projects/app/config/settings.yaml parse error", "llm"),
+    ("broken", "local", "Investigate the store that refuses every rename today", "llm"),
+    ("numbered", "local", "Set up Home Assistant heating schedule automation #2", "llm"),
+] + [(f"x-{s}", s, f"Summarize every open task on the board for the {s} run", "llm")
+     for s in EXCLUDED])
+make_home(root, [("long", "local", MODEL_TITLES[5], "llm")])
+
+def row(home, sid):
+    db = sqlite3.connect(home / "state.db")
+    try:
+        return db.execute("select title, title_source from sessions where id = ?", (sid,)).fetchone()
+    finally:
+        db.close()
+
+def store(home, sid, title, source):
+    db = sqlite3.connect(home / "state.db")
+    db.execute("update sessions set title = ?, title_source = ? where id = ?", (title, source, sid))
+    db.commit(); db.close()
+
+def log_lines(home):
+    log = home / "logs" / "session-title-clamp-debug.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+def record(home):
+    path = home / "session-title-clamp.json"
+    return json.loads(path.read_text()) if path.exists() else []
+
+ran = []
+def fake_hermes(cmd, **kw):
+    """hermes -p <agent> sessions rename <id> <title>, with Hermes' rules."""
+    ran.append(cmd)
+    done = lambda code, said: types.SimpleNamespace(returncode=code, stdout=said, stderr="")
+    home = root if cmd[2] == "default" else root / "profiles" / cmd[2]
+    sid, title = cmd[5], cmd[6]
+    if sid == "broken":
+        return done(1, "Error: database is locked\n")
+    db = sqlite3.connect(home / "state.db")
+    try:
+        held = db.execute("select id from sessions where title = ? and id != ?", (title, sid)).fetchone()
+        if held:
+            return done(1, f"Error: Title '{title}' is already in use by session {held[0]}\n")
+        db.execute("update sessions set title = ?, title_source = 'user' where id = ?", (title, sid))
+        db.commit()
+        return done(0, f"Session '{sid}' renamed to: {title}\n")
+    finally:
+        db.close()
+m.subprocess.run = fake_hermes
+
+# Sleeping is where the plugin waits for Hermes. Here it costs nothing,
+# is counted, and can stand in for Hermes storing a title meanwhile.
+sleeps, while_asleep = [], {}
+def fake_sleep(seconds):
+    sleeps.append(seconds)
+    act = while_asleep.pop(len(sleeps), None)
+    if act:
+        act()
+m.time.sleep = fake_sleep
+
 threads = []
 real_thread = m.threading.Thread
 m.threading.Thread = lambda **kw: (threads.append(real_thread(**kw)), threads[-1])[1]
-start_as(home, session_id="s1", model="x", platform="gateway")
-for t in threads:
-    t.join(10)
-start_as(home, session_id="s1")                # a second start of a clamped session does nothing
-# An agent whose state.db cannot be read: the worker gives up quietly.
-start_as(home.parent / "nowhere", session_id="s2")
-for t in threads:
-    t.join(10)
-cmd = ran[0] if ran else []
-checks = {
-    "the title is read from that agent's own state.db, and renamed there":
-        cmd[:5] == ["hermes", "-p", "coder", "sessions", "rename"] and cmd[5] == "s1",
-    "the worker carries that agent's home to the model call": llm_homes == [home],
-    "the new title is the clamped one":
-        len(cmd) == 7 and cmd[6].startswith("repository-deploy-review-") and len(cmd[6]) <= 28,
-    "the session is recorded as done in that agent's home":
-        json.loads((home / "session-title-clamp.json").read_text()) == ["s1"],
-    "a clamped session is not renamed twice": len(ran) == 1 and len(threads) == 2,
-    "an unreadable state.db renames nothing and leaves nothing in flight":
-        len(ran) == 1 and not m.in_flight,
-    "every clamped title fits 28 characters": all(len(r) <= 28 for r in results.values()),
-    "every clamped title carries the suffix": all(m.CLAMPED_RE.match(r) for r in results.values()),
-    "no clamped title starts with a dash": not any(r.startswith("-") for r in results.values()),
-    "three short words are all kept": results["short words"].startswith("zot-retention-policy-"),
-    "long words are dropped from the end": results["three long words"].startswith("infrastructure-"),
-    "a clamped title is recognised": m.is_clamped(results["short words"]),
-    "an ordinary title is not": not m.is_clamped("Daily Homelab Health Check"),
-}
-for name, passed in checks.items():
-    print(("ok    " if passed else "FAIL  ") + name)
+
+def fire(home, session_id, aux_task="title_generation", error=None):
+    """The title model has answered for this session: Hermes' hook, in
+    that agent's context. Returns how many workers it started."""
+    del sleeps[:]
+    before = len(threads)
+    ctx = contextvars.copy_context()
+    ctx.run(bound.set, home)
+    ctx.run(m.on_title_call, aux_task=aux_task, session_id=session_id, error=error,
+            platform="gateway", provider="snoc-strix", model="x", turn_id="t")
+    for t in threads[before:]:
+        t.join(20)
+    return len(threads) - before
+
+def untouched(home, sid, fired=1):
+    """Firing for this session renames nothing and writes nothing."""
+    was, commands, lines, kept = row(home, sid), len(ran), len(log_lines(home)), record(home)
+    started = fire(home, sid)
+    return (started == fired and row(home, sid) == was and len(ran) == commands
+            and len(log_lines(home)) == lines and record(home) == kept)
+
+hooks = []
+m.register(types.SimpleNamespace(register_hook=lambda name, fn: hooks.append((name, fn))))
+polls = int(m.WAIT_SECONDS / m.POLL_SECONDS)
+
+checks = {}
+checks["a model title that fits is left exactly as Hermes wrote it, with no rename"] = (
+    untouched(coder, "fits") and row(coder, "fits") == (FITS[0], "llm"))
+
+fire(coder, "long")
+checks["a long model title is renamed to its cut, in that agent's own store"] = (
+    ran == [["hermes", "-p", "coder", "sessions", "rename", "long", "Review the repository code"]]
+    and row(coder, "long") == ("Review the repository code", "user"))
+checks["the session is recorded as renamed, in that agent's home"] = (
+    record(coder) == ["long"] and len(log_lines(coder)) == 1)
+checks["a second firing for a session it renamed does nothing"] = untouched(coder, "long", fired=0)
+m.in_flight.add((str(coder), "fits"))
+checks["nor does one for a session a worker is still looking at"] = untouched(coder, "fits", fired=0)
+m.in_flight.clear()
+(coder / "session-title-clamp.json").unlink(missing_ok=True)
+m._clamped.clear()
+checks["nor does one after the record is lost: the title is a user title now, and fits"] = (
+    untouched(coder, "long"))
+
+store(coder, "long", "What the owner calls this chat", "user")
+checks["a firing after a hand rename does nothing"] = untouched(coder, "long")
+checks["a prompt rebuild cannot reach the plugin: it hooks the title call and nothing else"] = (
+    hooks == [("post_auxiliary_call", m.on_title_call)] and not hasattr(m, "on_session_start"))
+checks["a title typed by hand is never touched"] = untouched(coder, "typed")
+checks["nor a title with no source, which Hermes treats as typed"] = untouched(coder, "unsourced")
+
+# Hermes stores the model's title while the plugin is on its third wait.
+seen = {}
+def hermes_stores_title():
+    seen["commands"], seen["title"] = len(ran), row(coder, "slow")
+    store(coder, "slow", "Find out why the deploy keeps restarting the gateway", "llm")
+while_asleep[3] = hermes_stores_title
+commands = len(ran)
+fire(coder, "slow")
+checks["the placeholder is not touched while the model's title is waited for"] = (
+    seen == {"commands": commands, "title": (PLACEHOLDER, "derived")} and len(sleeps) == 3)
+checks["and the model's title is what gets cut when it arrives"] = (
+    row(coder, "slow") == ("Find out why the deploy", "user"))
+
+for sid in ("stuck", "untitled"):
+    was, commands, lines = row(coder, sid), len(ran), len(log_lines(coder))
+    fire(coder, sid)
+    checks[f"the wait runs out on a session left {'untitled' if sid == 'untitled' else 'with its placeholder'}:"
+           " nothing written, one log line"] = (
+        row(coder, sid) == was and len(ran) == commands and sid not in record(coder)
+        and len(sleeps) == polls and len(log_lines(coder)) == lines + 1
+        and f"within {m.WAIT_SECONDS}s" in log_lines(coder)[-1] and not m.in_flight)
+checks["the wait is half a minute of half-second looks"] = (
+    (m.WAIT_SECONDS, m.POLL_SECONDS, polls) == (30, 0.5, 60))
+
+for s in EXCLUDED:
+    checks[f"a session whose source is {s} is never touched"] = (
+        untouched(coder, f"x-{s}") and not sleeps)
+checks["every source that is not a conversation is on the list"] = (
+    m.EXCLUDED_SOURCES == set(EXCLUDED))
+
+commands = len(ran)
+fire(coder, "clash")
+checks["a cut another session holds gets one number, and stays within the limit"] = (
+    [c[6] for c in ran[commands:]] == ["Debug the gateway restart loop",
+                                       "Debug the gateway restart loop #2"]
+    and row(coder, "clash") == ("Debug the gateway restart loop #2", "user")
+    and row(coder, "holder") == ("Debug the gateway restart loop", "llm"))
+fire(coder, "clash-again")
+checks["the number is one past the highest in use"] = (
+    row(coder, "clash-again") == ("Debug the gateway restart loop #3", "user"))
+commands = len(ran)
+fire(coder, "tight")
+checks["where a number would not fit, a shorter cut is tried before a number"] = (
+    [c[6] for c in ran[commands:]] == ["Reconcile household budget spreadsheets",
+                                       "Reconcile household budget"]
+    and row(coder, "tight") == ("Reconcile household budget", "user"))
+checks["every title the plugin wrote is within both limits"] = all(
+    len(c[6]) <= 40 and len(m.NUMBER_RE.sub(r"\1", c[6]).split()) <= 5 for c in ran)
+
+for sid, which in (("no-cut", "with no clean cut"), ("broken", "whose rename fails")):
+    was, commands, lines = row(coder, sid), len(ran), len(log_lines(coder))
+    fire(coder, sid)
+    checks[f"a title {which} is left as Hermes wrote it, with one log line"] = (
+        row(coder, sid) == was and sid not in record(coder)
+        and len(ran) == commands + (sid == "broken") and len(log_lines(coder)) == lines + 1)
+fire(coder, "numbered")
+checks["a number Hermes added is dropped with the words past the cut"] = (
+    row(coder, "numbered") == ("Set up Home Assistant heating", "user"))
+
+# The same session id in two agents: one that Coder has on its record
+# is still the default agent's to look at.
+m.clamped_sessions(coder).add("long")
+kept = record(coder)
+fire(root, "long")
+checks["the default agent's session is renamed with -p default, in its own store"] = (
+    ran[-1][:6] == ["hermes", "-p", "default", "sessions", "rename", "long"]
+    and row(root, "long") == ("Default models on lemonade server", "user")
+    and row(coder, "long") == ("What the owner calls this chat", "user"))
+checks["each agent keeps its own record"] = record(root) == ["long"] and record(coder) == kept
+
+commands, lines = len(ran), len(log_lines(coder))
+started = [fire(coder, "fits", aux_task="compression"),
+           fire(coder, "typed", error="TimeoutError: the title model did not answer"),
+           fire(coder, None), fire(coder, "")]
+checks["another side-call, a failed title call and one with no session start nothing"] = (
+    started == [0, 0, 0, 0] and len(ran) == commands)
+checks["a title call with no session is said once in the log"] = (
+    len(log_lines(coder)) == lines + 1 and "without a session id" in log_lines(coder)[-1])
+checks["nothing is left in flight"] = not m.in_flight
+report(checks)
 PY
 cat "$T/clamp.out"
 grep -q '^FAIL\|Traceback' "$T/clamp.out" && FAILED=1
-[ -s "$T/clamp.out" ] || fail "title clamp assertions ran"
+[ -s "$T/clamp.out" ] || fail "title shortening assertions ran"
 
 echo "== check-plugins.py"
 # A scratch Hermes home with a default agent and one profile, a
@@ -624,6 +849,15 @@ PY
 cat "$T/fassert.out"
 grep -q '^FAIL\|Traceback' "$T/fassert.out" && FAILED=1
 [ -s "$T/fassert.out" ] || fail "fleet assertions ran"
+
+# sessions.yaml is the default agent's. A profile has no sessions block,
+# Hermes deletes nothing from a store without one, and the apply gives
+# it none.
+if grep -q '^sessions:' "$T/profiles/coder/config.yaml" "$T/profiles/life/config.yaml"; then
+    fail "the sessions block is not pushed down to a profile"
+else
+    ok "the sessions block is not pushed down to a profile"
+fi
 
 # The filter limits the loop to one profile. The overlay has the last
 # word on everything but routing: a model named in it loses to

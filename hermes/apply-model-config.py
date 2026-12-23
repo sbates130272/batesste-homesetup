@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Merge this repo's Hermes config overlays into ~/.hermes/config.yaml.
 
-Seven files, each owning one decision: models.yaml the model routing,
+Eight files, each owning one decision: models.yaml the model routing,
 mcp.yaml the MCP servers, computer-use.yaml the computer-use toolset and Bot Screen,
 approvals.yaml the permanent approval allowlist, voice.yaml the STT and
 TTS providers, gateway.yaml the Webapp listener and the WhatsApp bridge
-port, plugins.yaml the plugins each agent has to have enabled.
+port, sessions.yaml that old sessions are not deleted, plugins.yaml the
+plugins each agent has to have enabled.
 
 The Hermes installer owns config.yaml: it rewrites it on every update and
 adds keys as the schema version moves. So this does not template the file,
@@ -51,7 +52,8 @@ Usage:
     ./apply-model-config.py [--dry-run] [--config PATH] [--models PATH]
                             [--mcp PATH] [--computer-use PATH]
                             [--approvals PATH] [--voice PATH]
-                            [--gateway PATH] [--plugins PATH]
+                            [--gateway PATH] [--sessions PATH]
+                            [--plugins PATH]
                             [--profile NAME] [--profile-overlays PATH]
 """
 
@@ -114,6 +116,7 @@ DEFAULT_COMPUTER_USE = HERE / "computer-use.yaml"
 DEFAULT_APPROVALS = HERE / "approvals.yaml"
 DEFAULT_VOICE = HERE / "voice.yaml"
 DEFAULT_GATEWAY = HERE / "gateway.yaml"
+DEFAULT_SESSIONS = HERE / "sessions.yaml"
 DEFAULT_PLUGINS = HERE / "plugins.yaml"
 
 
@@ -368,6 +371,9 @@ def main():
     parser.add_argument("--gateway", type=pathlib.Path, default=DEFAULT_GATEWAY,
                         help="Webapp listener and bridge port; skipped if the "
                              "file is absent")
+    parser.add_argument("--sessions", type=pathlib.Path, default=DEFAULT_SESSIONS,
+                        help="whether old sessions are deleted; skipped if the "
+                             "file is absent")
     parser.add_argument("--profile", action="append", default=None, metavar="NAME",
                         help="limit the profile loop to NAME; repeatable. Default: "
                              "every profile named in profile_overrides")
@@ -426,6 +432,11 @@ def main():
     # Not pushed down either: there is one gateway and one Webapp listener.
     if args.gateway.exists():
         deep_merge(desired, yaml.safe_load(args.gateway.read_text()) or {})
+
+    # Not pushed down either: each profile has a store of its own, and
+    # with no sessions key Hermes deletes nothing from it.
+    if args.sessions.exists():
+        deep_merge(desired, yaml.safe_load(args.sessions.read_text()) or {})
 
     # The one overlay that reaches profiles by name: every agent has its
     # own plugins.enabled, and plugins.yaml says which plugins each needs.

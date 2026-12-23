@@ -22,12 +22,13 @@ of decisions that would otherwise be lost on the next update:
 | [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env` |
 | [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
 | [`gateway.yaml`](./gateway.yaml) | The Webapp listener and the WhatsApp bridge port |
+| [`sessions.yaml`](./sessions.yaml) | That Hermes does not delete old sessions by age |
 | [`plugins.yaml`](./plugins.yaml), [`check-plugins.py`](./check-plugins.py) | Which plugins each agent has to have enabled, and the check that every agent still does |
 | [`agents.yaml`](./agents.yaml), [`apply-agents.py`](./apply-agents.py), [`agent-icons/`](./agent-icons/) | What each agent is for and is called, and the picture a new one starts with |
 | [`env.manifest`](./env.manifest), [`check-env.sh`](./check-env.sh) | Which variables `~/.hermes/.env` must hold, checked by name |
 | [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
-| [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The session-title-clamp hook plugin; the repo copy is the source of truth, `deploy.sh` installs it for every agent |
+| [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The plugin that shortens a long session title (see [Titles](#titles)); the repo copy is the source of truth, `deploy.sh` installs it for every agent |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
 ```bash
@@ -134,6 +135,116 @@ Two things it cannot see:
   turned on once per browser, in the web app's settings under Plugins.
   No deploy can do that.
 - **Plugin settings.** `plugins.entries` is not carried here.
+
+## Sessions
+
+### Titles
+
+Hermes names a session twice. As the first turn starts it writes a
+placeholder: the first line of the opening message, cut at 48
+characters. Then one call to the title model
+(`auxiliary.title_generation`) produces a title of three to seven
+words, which replaces the placeholder during that turn or just after
+it. Each title is stored with where it came from, `title_source`:
+`derived` for the placeholder, `llm` for the model's, `user` for one
+somebody typed. The model's title replaces the placeholder, once, and
+nothing Hermes writes by itself replaces a `user` title.
+
+The [`session-title-clamp`](./plugins/session-title-clamp/) plugin
+shortens the model's title a little, and does nothing else:
+
+- A model title of at most 5 words and 40 characters is left exactly as
+  Hermes wrote it. No rename happens at all.
+- A longer one is cut to its first words, as many as fit both limits. A
+  cut never ends on a small word (`to`, `the`, `and`, `of`, `for`, `in`,
+  `a`, `with` and a few more like them) or on punctuation. The words,
+  their capitals and the spaces between them are Hermes' own, and no
+  model is asked.
+- Titles are unique in an agent's store, and Hermes refuses a rename to
+  one that is taken (`Title '...' is already in use by session ...`).
+  Only then does the plugin add a number, the way Hermes numbers a taken
+  title itself: `#2`, or one past the highest in use. Where the number
+  would run past 40 characters, a shorter cut is tried first.
+- A title with no clean cut is left as Hermes wrote it: one whose
+  second word is a path too long to keep, say, where the cut would leave
+  a single word.
+- A title typed by hand in the few seconds between Hermes storing its
+  own and the plugin's rename landing is overwritten by the cut. The
+  rename goes through `hermes sessions rename`, which cannot check what
+  it replaces. After that one rename the plugin never touches the chat
+  again.
+
+It leaves alone:
+
+- **The placeholder.** A rename can only be stored as `user`, and Hermes
+  never replaces a `user` title with its own. Until December 2026 this
+  plugin renamed whatever title it found within 30 seconds of the first
+  turn, which was nearly always the placeholder, to three lowercase
+  words and a random number. That shut the model's title out for good,
+  and it is where names such as `can-you-look-508` came from.
+- **A title typed by hand**, in the dashboard, with `/title` or with
+  `hermes sessions rename`.
+- **Sessions that are not conversations**, told by the `source` Hermes
+  stores for each: `cron`, `subagent`, `api_server` (the voice line,
+  which its bridge names), `webhook`, `kanban`, `acp`, `oneshot` and
+  `tool`.
+
+Hermes has no hook for "a title was stored". The plugin listens for the
+one that fires when the title model has answered, `post_auxiliary_call`,
+which carries the id of the session whose turn asked. It then reads
+that session's row twice a second, for up to 30 seconds, until the
+model's title is there; storing it is the next thing Hermes does. If
+none arrives in that time, because Hermes turned the answer down, the
+plugin writes one line to
+`logs/session-title-clamp-debug.log` in that agent's home and the
+session keeps its placeholder. Hermes tries again on the second and
+third message of a chat, and each try reaches the plugin the same way.
+A prompt rebuild in a continuing chat (a model switch, a changed working
+directory) does not reach it at all.
+
+The store cannot tell a title the plugin wrote from one the owner
+typed, since both are `user`. So the plugin keeps the ids it renamed in
+`session-title-clamp.json` in each agent's home, and its log has a line
+for every title it cut.
+
+Titles that were there before this are not rewritten. A session named
+`can-you-look-508` keeps that name until somebody renames it.
+
+### Nothing is deleted by age
+
+Hermes can delete old sessions by itself. With `sessions.auto_prune`
+true the gateway, about once a day, permanently deletes every ended
+session that has been idle for `sessions.retention_days`, archived ones
+included. Only a pinned session is kept. The default agent had that on,
+at 90 days, until the owner switched it off on 2026-12-22. Memory Wiki's
+pages and daily logs are built from session history, so a session that
+is deleted is gone from there too.
+
+[`sessions.yaml`](./sessions.yaml) declares `sessions.auto_prune: false`,
+so that an apply puts it back after a config rewrite, or anything else,
+switches it on. It declares nothing more:
+
+- The other `sessions` keys in the live config do nothing while it is
+  off, and are left as they are.
+- `sessions.auto_archive` is deliberately not declared. The owner left
+  it off, and it is the key the dashboard's "Archive after" control
+  writes. A value in this folder would overwrite that control's setting
+  on every deploy.
+- It is for the default agent only. Coder, Homelab and Life have no
+  `sessions` block, off is Hermes' default, and the apply does not push
+  the key down to a profile. Hermes asks an agent with no `auto_prune`
+  key once, when the disk holding its `state.db` runs low, whether to
+  switch it on. Short of an edit to that agent's config, by hand or in
+  the dashboard, that question is the only way it comes on for a profile.
+
+With it off a session goes only when somebody deletes it: `hermes
+sessions delete`, `hermes sessions prune`, or the dashboard.
+
+The end-to-end check under [Health checks](#health-checks), `hermes -z`,
+stores one session for every run, with the source `oneshot`. Hermes
+leaves those out of its session lists unless asked for them. The check
+is kept as it is, because none that stores nothing sends a turn through
+Hermes itself.
 
 ## Agents
 

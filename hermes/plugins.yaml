@@ -67,8 +67,16 @@ plugins:
     state: enabled
     profiles: all
 
-  # Clamps session titles to 3 words / 28 characters for the mobile
-  # sidebar. Not from any catalog: the source is in plugins/ here, and
+  # Shortens the title Hermes' title model gives a new session when it
+  # runs past 5 words or 40 characters: cut at a word boundary, Hermes'
+  # own words and capitals kept, a number added only if another session
+  # holds the result. A title that fits is not renamed at all. It leaves
+  # alone the placeholder Hermes shows first (a rename is stored as a
+  # hand rename, and Hermes never replaces one of those, so a renamed
+  # placeholder would shut the model's title out for good), any title
+  # typed by hand, and sessions that are not conversations: cron,
+  # subagent, api_server (the voice line), webhook, kanban, acp, oneshot
+  # and tool. Not from any catalog: the source is in plugins/ here, and
   # Hermes has no way to restore it. On every agent, because each has its
   # own sessions.
   session-title-clamp:
