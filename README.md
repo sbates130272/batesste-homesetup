@@ -378,6 +378,23 @@ which those forwards do not carry. The two phone units are installed
 only once the plugin's secrets are entered and
 `hermes talk phone setup` has switched Phone mode on.
 
+The stack's secrets are kept in the dotfiles, as the credentials Hermes
+reads are. There are seven: five in `dograh/.env` (the login-signing
+secret, the passwords of the database, the cache and the object store,
+and the relay's secret) and two in the bridge's own file (its token and
+the Dograh API key).
+`dograh/sync-secrets.sh` keeps the two files on the box in step with
+`~/.secrets.env`, where each has a name beginning `DOGRAH_`, and
+`deploy.sh` runs it first and checks it last. A rebuilt box is given
+the values the old one had, so a restored database still opens. One
+rule differs from the Hermes side: a value on the box is never replaced
+by a different one from the dotfiles. Some of these are bound to stored
+data (a database volume keeps the password it was first started with),
+so where the two differ the deploy stops and says which side to
+believe. The first copy into the dotfiles is one command, run by hand:
+`./sync-secrets.sh --to-dotfiles`. A box with no dotfiles deploys with
+`--skip-secrets`.
+
 # Firefly III
 
 I use [Firefly III][ref-firefly] for personal finance tracking. I have

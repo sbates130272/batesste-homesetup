@@ -18,7 +18,8 @@ Creates, or brings up to date, three things through Dograh's own API:
 It reads two secrets from ~/.config/batesste-dograh/hermes-voice.secrets
 and prints neither: BRIDGE_TOKEN (hermes-voice-bridge.py --init-secrets
 writes it) and DOGRAH_API_KEY (create one in the Dograh UI under API keys
-and add the line DOGRAH_API_KEY=... by hand).
+and add the line DOGRAH_API_KEY=... by hand). sync-secrets.sh keeps both
+in the dotfiles as well.
 
 It also writes two small files for the short address,
 https://dograh.fold-leaffish.ts.net/: the one-line page behind it, which

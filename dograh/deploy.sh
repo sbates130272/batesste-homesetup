@@ -58,10 +58,18 @@
 # mode is off"), and a unit installed early would restart every five
 # seconds for as long as it took to find a phone number.
 #
+# Before any of it: sync-secrets.sh. The stack's five secrets (.env) and
+# the voice bridge's two are kept in the dotfiles. What only the dotfiles
+# have is written to this box, so a rebuilt box starts on the values the
+# old one had, and a value that differs from the dotfiles' stops the
+# deploy before anything is started on it. What neither has is generated
+# here, once, and is on this box only until
+# `./sync-secrets.sh --to-dotfiles` has been run.
+#
 # Everything is idempotent. Safe to re-run after `hermes update`, a vendor
-# compose refresh, or a key rotation. Secrets are never written here:
-# DOGRAH_API_KEY and DOGRAH_BRIDGE_TOKEN are entered once with
-# `hermes plugins config hermes-talk`.
+# compose refresh, or a key rotation. The Phone-mode secrets are never
+# written here: Hermes' own DOGRAH_API_KEY and DOGRAH_BRIDGE_TOKEN are
+# entered once with `hermes plugins config hermes-talk`.
 
 set -euo pipefail
 
@@ -95,7 +103,7 @@ export REGISTRY="${REGISTRY:-ghcr.io/dograh-hq}"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--pull] [--skip-hermes] [-h]
+Usage: $(basename "$0") [--dry-run] [--pull] [--skip-hermes] [--skip-secrets] [-h]
 
 Deploy the Dograh stack from this repo, assert its tailscale serve
 entries, install the bridge that lets a web call ask Hermes, and wire
@@ -103,12 +111,15 @@ hermes-talk Phone mode to the stack. Idempotent; run it after a hermes
 update or a vendor compose refresh.
 
 Options:
-  --dry-run     Show what would change without writing anything.
-  --pull        docker compose pull first (updates :latest images). Off by
-                default so a deploy never swaps a working stack unexpectedly.
-  --skip-hermes Deploy the stack only; skip all hermes-touching phases,
-                the voice bridge included.
-  -h, --help    Show this help message.
+  --dry-run      Show what would change without writing anything.
+  --pull         docker compose pull first (updates :latest images). Off by
+                 default so a deploy never swaps a working stack unexpectedly.
+  --skip-hermes  Deploy the stack only; skip all hermes-touching phases,
+                 the voice bridge included.
+  --skip-secrets Do not compare the stack's secrets with the dotfiles
+                 (sync-secrets.sh), for a box that has no dotfiles. Run
+                 on what this box has, or generates.
+  -h, --help     Show this help message.
 EOF
     exit "${1:-0}"
 }
@@ -116,13 +127,15 @@ EOF
 DRY_RUN=false
 PULL=false
 SKIP_HERMES=false
+SKIP_SECRETS=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --dry-run)     DRY_RUN=true;     shift ;;
-        --pull)        PULL=true;        shift ;;
-        --skip-hermes) SKIP_HERMES=true; shift ;;
-        -h|--help)     usage ;;
+        --dry-run)      DRY_RUN=true;      shift ;;
+        --pull)         PULL=true;         shift ;;
+        --skip-hermes)  SKIP_HERMES=true;  shift ;;
+        --skip-secrets) SKIP_SECRETS=true; shift ;;
+        -h|--help)      usage ;;
         *) echo "Error: unknown option '$1'" >&2; usage 2 >&2 ;;
     esac
 done
@@ -149,51 +162,100 @@ except Exception:
 
 cd "${SCRIPT_DIR}"
 
+# ---------------------------------------------------------------- secrets
+# Before the .env step, so that a rebuilt box starts on the values the
+# old one had: those are what a restored database volume opens with, and
+# a freshly generated password is not. sync-secrets.sh writes what only
+# the dotfiles have and stops where a value on this box differs from
+# theirs; its header says why the dotfiles do not simply win.
+ENV_WAS_THERE=false
+[[ -f .env ]] && ENV_WAS_THERE=true
+SECRETS_OK=true
+if $SKIP_SECRETS; then
+    echo "==> Dograh secrets: not compared with the dotfiles (--skip-secrets)"
+else
+    echo "==> Dograh secrets (the dotfiles and this box)"
+    if $DRY_RUN; then
+        # Not a reason to stop a dry run: the point of one is to see
+        # everything that is wrong.
+        "${SCRIPT_DIR}/sync-secrets.sh" --dry-run 2>&1 | sed 's/^/    /' || SECRETS_OK=false
+    elif ! "${SCRIPT_DIR}/sync-secrets.sh" 2>&1 | sed 's/^/    /'; then
+        echo "Error: nothing was started. Put the secrets right first (see above)," >&2
+        echo "       or run on what this box has: --skip-secrets." >&2
+        exit 1
+    fi
+fi
+
 # ------------------------------------------------------------------- .env
-# First of all: the compose file will not be read at all, not even to
-# list the stack's ports for the preflight below, while a secret it
-# requires is missing.
+# Next: the compose file will not be read at all, not even to list the
+# stack's ports for the preflight below, while a secret it requires is
+# missing.
 echo "==> Dograh .env"
 gen_secret() {
     openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
 }
-if [[ -f .env ]]; then
-    echo "    .env exists -- left untouched (secrets are never rewritten)"
-    # One secret the first .env did not have: the relay's. Added once, by
-    # name; nothing that is there is read back or changed.
-    if ! grep -q '^TURN_SECRET=.' .env; then
-        echo "    adding TURN_SECRET (the relay for a browser behind SSH forwards)"
-        if $DRY_RUN; then
-            echo "[dry-run] append TURN_SECRET to .env"
-            # So that the rest of the dry run can read the compose file.
-            export TURN_SECRET=not-written-in-a-dry-run
-        else
-            [[ -z "$(tail -c 1 .env)" ]] || echo >> .env
-            echo "TURN_SECRET=$(gen_secret)" >> .env
-            chmod 600 .env
-        fi
+STACK_SECRETS=(OSS_JWT_SECRET POSTGRES_PASSWORD REDIS_PASSWORD MINIO_ROOT_PASSWORD TURN_SECRET)
+MADE=()
+# fill_env <file> <true if the file was there before this run>
+# A generated value for each secret FILE should have and has none for;
+# MADE says which. A file from before this run is only ever given
+# TURN_SECRET, the one secret the first .env did not have: a new
+# POSTGRES_PASSWORD beside a database that was started on another would
+# lock the api out, so nothing else that is missing there is made up. A
+# file this run made from the dotfiles, or has yet to make, gets all
+# five, and the two settings that are not secrets. Nothing that is there
+# is read back or changed.
+fill_env() {
+    local file="$1" was_there="$2" name wanted=(TURN_SECRET) settings=()
+    MADE=()
+    $was_there || wanted=("${STACK_SECRETS[@]}")
+    for name in "${wanted[@]}"; do
+        grep -qs "^${name}=." "${file}" || MADE+=("${name}")
+    done
+    if ! $was_there; then
+        grep -qs '^MINIO_ROOT_USER=' "${file}" || settings+=(MINIO_ROOT_USER=dograh)
+        grep -qs '^ENABLE_SIGNUP=' "${file}" || settings+=(ENABLE_SIGNUP=true)
     fi
+    if $DRY_RUN || [[ $(( ${#MADE[@]} + ${#settings[@]} )) -eq 0 ]]; then return 0; fi
+    (
+        umask 077
+        if [[ ! -f "${file}" ]]; then
+            echo "# Generated by dograh/deploy.sh -- secrets, never commit (gitignored)." > "${file}"
+        elif [[ -n "$(tail -c 1 "${file}")" ]]; then
+            echo >> "${file}"
+        fi
+        for name in "${MADE[@]}"; do echo "${name}=$(gen_secret)" >> "${file}"; done
+        for name in "${settings[@]}"; do echo "${name}" >> "${file}"; done
+    )
+    chmod 600 "${file}"
+}
+if $ENV_WAS_THERE; then
+    echo "    .env exists -- left untouched (secrets are never rewritten)"
+elif [[ -f .env ]]; then
+    echo "    .env was made just now, from the dotfiles (see above)"
 else
-    echo "    generating .env with fresh secrets..."
+    echo "    no .env yet"
+fi
+fill_env .env "${ENV_WAS_THERE}"
+if [[ ${#MADE[@]} -gt 0 ]]; then
+    if ! $DRY_RUN; then
+        echo "    generated: ${MADE[*]}"
+        echo "    On this box only, until they are in the dotfiles:"
+        echo "        ${SCRIPT_DIR}/sync-secrets.sh --to-dotfiles"
+    elif [[ -f .env ]]; then
+        echo "[dry-run] append to .env, generated: ${MADE[*]}"
+    else
+        echo "[dry-run] write .env (mode 0600): the dotfiles' value for each secret they"
+        echo "          have (see above), a generated one for the rest"
+    fi
     if $DRY_RUN; then
-        echo "[dry-run] write .env (mode 0600) with generated secrets"
         # So that the rest of the dry run can read the compose files: these
         # are the two they cannot be read without.
-        export OSS_JWT_SECRET=not-written-in-a-dry-run TURN_SECRET=not-written-in-a-dry-run
-    else
-        (
-            umask 077
-            cat > .env <<EOF
-# Generated by dograh/deploy.sh -- secrets, never commit (gitignored).
-OSS_JWT_SECRET=$(gen_secret)
-POSTGRES_PASSWORD=$(gen_secret)
-REDIS_PASSWORD=$(gen_secret)
-MINIO_ROOT_USER=dograh
-MINIO_ROOT_PASSWORD=$(gen_secret)
-TURN_SECRET=$(gen_secret)
-ENABLE_SIGNUP=true
-EOF
-        )
+        for name in "${MADE[@]}"; do
+            case "${name}" in
+                OSS_JWT_SECRET|TURN_SECRET) export "${name}=not-written-in-a-dry-run" ;;
+            esac
+        done
     fi
 fi
 
@@ -510,6 +572,10 @@ fi
 # ------------------------------------------------------------------ verify
 if $DRY_RUN; then
     echo "==> Dry run complete. Nothing was written."
+    if ! $SECRETS_OK; then
+        echo "    A real run stops at the secrets (see the top of this output)."
+        exit 1
+    fi
     exit 0
 fi
 
@@ -703,6 +769,15 @@ except Exception:
     fi
 fi
 
+# The secrets the stack is now running on, against the dotfiles. One that
+# this run generated, or that was never copied, is on this box only: a
+# rebuild would make another, and a restored database would not open.
+if ! $SKIP_SECRETS; then
+    if ! "${SCRIPT_DIR}/sync-secrets.sh" --check 2>&1 | sed 's/^/    /'; then
+        STATUS=1
+    fi
+fi
+
 # The loopback checks above pass with the tailnet path broken. This is
 # the path a browser actually takes, WebSocket upgrade included.
 if ! $SERVE_OK; then
@@ -720,6 +795,7 @@ if [[ ${STATUS} -ne 0 ]]; then
     echo "    journalctl --user -u batesste-dograh-phone-bridge -n 50"
     echo "    journalctl --user -u batesste-dograh-hermes-voice -n 50"
     echo "    docker compose logs turn --tail 50"
+    echo "    ./sync-secrets.sh --check"
     exit 1
 fi
 
