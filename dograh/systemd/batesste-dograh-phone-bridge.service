@@ -1,0 +1,24 @@
+# Hermes Talk Phone bridge (Dograh carrier mode).
+# Receives authenticated call turns from the local Dograh stack and injects
+# them into the live Hermes session. The plugin hardcodes a 127.0.0.1 bind
+# (bridge.py), so the companion forward unit exposes it to the dograh-api
+# container on docker0. Installed by dograh/deploy.sh -- this repo is the
+# source of truth. Requires DOGRAH_BRIDGE_TOKEN in the Hermes secret
+# settings (hermes plugins config hermes-talk).
+[Unit]
+Description=Hermes Talk Phone bridge (Dograh carrier)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="HERMES_HOME=%h/.hermes"
+Environment="PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=%h/.hermes/hermes-agent/.hermes/bin/hermes talk phone bridge
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

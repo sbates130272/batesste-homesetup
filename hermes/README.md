@@ -19,12 +19,16 @@ of decisions that would otherwise be lost on the next update:
 | [`approvals.yaml`](./approvals.yaml) | The whole permanent approval allowlist |
 | [`voice.yaml`](./voice.yaml) | Which STT and TTS providers, and why not the obvious one |
 | [`apply-model-config.py`](./apply-model-config.py) | Merges those into `~/.hermes/config.yaml` and any profiles |
-| [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env` |
+| [`sync-secrets.sh`](./sync-secrets.sh) | Projects `LEMONADE_API_KEY` and the GitHub PAT from the dotfiles into `~/.hermes/.env`, and keeps the profiles' copies and the Firefly token file in step |
 | [`computer-use.yaml`](./computer-use.yaml) | The `computer_use` toolset and the Bot Screen it acts on |
-| [`gateway.yaml`](./gateway.yaml) | The Webapp listener, the WhatsApp bridge port, and the plugins that must stay enabled |
+| [`gateway.yaml`](./gateway.yaml) | The Webapp listener and the WhatsApp bridge port |
+| [`sessions.yaml`](./sessions.yaml) | That Hermes does not delete old sessions by age |
+| [`plugins.yaml`](./plugins.yaml), [`check-plugins.py`](./check-plugins.py) | Which plugins each agent has to have enabled, and the check that every agent still does |
+| [`agents.yaml`](./agents.yaml), [`apply-agents.py`](./apply-agents.py), [`agent-icons/`](./agent-icons/) | What each agent is for and is called, and the picture a new one starts with |
 | [`env.manifest`](./env.manifest), [`check-env.sh`](./check-env.sh) | Which variables `~/.hermes/.env` must hold, checked by name |
 | [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
+| [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The plugin that shortens a long session title (see [Titles](#titles)); the repo copy is the source of truth, `deploy.sh` installs it for every agent |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
 ```bash
@@ -41,6 +45,279 @@ rewrite on the way to schema v56 dropped `mcp_servers`,
 `~/.hermes/config.yaml` without a word, and nothing noticed for two days
 because nothing was run. Everything it dropped was still in this folder.
 
+## What a deploy will not do to `~/.hermes`
+
+The deploy writes into an install it does not own, so it is held to a
+few rules, and `tests/run.sh` checks the ones that can be checked
+offline:
+
+- **It merges, it does not rebuild.** Only keys an overlay names are
+  touched. A live `config.yaml` that is empty or does not parse is left
+  exactly as found and the deploy stops: merging into nothing would
+  write back a file holding this folder's keys and none of Hermes' own.
+- **It drops nothing it does not own.** An apply that would remove a
+  top-level key, or a plugin from `plugins.enabled`, refuses to write.
+  What it does own, it owns whole: `mcp_servers` is replaced, and so is
+  every list an overlay names, because a merge replaces a list rather
+  than adding to it: `command_allowlist`, `toolsets`,
+  `fallback_providers`, and the delegation chain and routes. A server,
+  an "always" approval or a route added on the box and not in this
+  folder is gone after the next deploy, and the dry run shows it going.
+- **It does not write over a save it did not see.** If `config.yaml`
+  changes between the read and the write, nothing is written.
+- **Everything it replaces is kept.** `config.yaml` and `.env` go to
+  `~/.hermes/backups/config/`; a workspace script or plugin file that
+  differs from the repo copy goes to `~/.hermes/backups/deploy/<time>/`
+  before it is overwritten.
+
+None of that protects a setting this folder does not carry, and none of
+it stops another writer. On 2026-12-20 an agent session running on the
+fallback model set out to add a provider to the live config by hand.
+Hermes' file tools refused ("Agent cannot modify security-sensitive
+configuration with file tools"), so it used shell commands instead, and
+within two minutes had cut the file off after the providers block.
+Nothing rebuilt what was lost. Hermes kept five copies of the broken
+file as `config.yaml.corrupt.*`, and the file that was left had no
+`plugins` section and none of sixteen other top-level sections
+(`timezone`, `sessions`, `terminal`, `skills` and others). The plugins
+this folder declared at the time came back at the next apply. The rest
+did not, because nothing here names them. They were put back by hand on
+2026-12-21 from the last full copy, which is kept as
+`~/.hermes/backups/keep/config.yaml.before-2026-12-20-truncation`.
+
+## Plugins
+
+For a plugin installed from the catalog or from this folder,
+`plugins.enabled` in a config file is the only thing that makes it load,
+and a name that goes missing from it goes missing silently.
+[`plugins.yaml`](./plugins.yaml) is the record of what should be there:
+every plugin this deployment depends on, which agents need it, where it
+comes from, and why the ones left off are left off.
+
+Each agent has its own plugins. The default agent loads from
+`~/.hermes/plugins/` and its own `plugins.enabled`; each fleet profile
+loads from `~/.hermes/profiles/<name>/plugins/` and its own list. A plugin
+on the default agent is not on Coder, Homelab or Life unless
+`plugins.yaml` gives it `profiles: all`, which today is Memory Wiki, the
+title hook and the mobile connector.
+
+The agents are the default one and the profiles
+[`models.yaml`](./models.yaml) names under `profile_overrides`, once they
+are provisioned. Those are the ones the apply writes to, so they are the
+ones that get plugins and are checked. A profile directory `models.yaml`
+does not name is reported once and otherwise left alone.
+
+The apply adds missing names and never removes one. `deploy.sh` copies
+the plugins whose source is in this folder into every agent that needs
+them, and then runs [`check-plugins.py`](./check-plugins.py), dry runs
+included:
+
+```bash
+./check-plugins.py          # read-only, any time
+```
+
+For each agent it prints the plugins it found installed and enabled, by
+name. It fails when a needed plugin is not installed, is not in
+`plugins.enabled`, or is in `plugins.disabled` (which wins over enabled),
+and says what puts each right. Run by `deploy.sh`, which hands it each
+agent's `hermes plugins list --json`, it also fails when Hermes itself
+does not report the plugin as enabled or has recalled it from the
+catalog; run by hand it works from the files alone. It warns about a plugin that is enabled on an agent but that
+`plugins.yaml` does not give to that agent, because nothing would bring
+that one back. A catalog plugin at a different revision than the one
+recorded is only noted: Hermes updates catalog plugins by itself.
+
+Two things it cannot see:
+
+- **Whether a page is switched on in the browser.** The web app keeps
+  the on/off choice for each of its own plugin pages in that browser's
+  storage, and Memory Wiki's page ships switched off. It has to be
+  turned on once per browser, in the web app's settings under Plugins.
+  No deploy can do that.
+- **Plugin settings.** `plugins.entries` is not carried here.
+
+## Sessions
+
+### Titles
+
+Hermes names a session twice. As the first turn starts it writes a
+placeholder: the first line of the opening message, cut at 48
+characters. Then one call to the title model
+(`auxiliary.title_generation`) produces a title of three to seven
+words, which replaces the placeholder during that turn or just after
+it. Each title is stored with where it came from, `title_source`:
+`derived` for the placeholder, `llm` for the model's, `user` for one
+somebody typed. The model's title replaces the placeholder, once, and
+nothing Hermes writes by itself replaces a `user` title.
+
+The [`session-title-clamp`](./plugins/session-title-clamp/) plugin
+shortens the model's title a little, and does nothing else:
+
+- A model title of at most 5 words and 40 characters is left exactly as
+  Hermes wrote it. No rename happens at all.
+- A longer one is cut to its first words, as many as fit both limits. A
+  cut never ends on a small word (`to`, `the`, `and`, `of`, `for`, `in`,
+  `a`, `with` and a few more like them) or on punctuation. The words,
+  their capitals and the spaces between them are Hermes' own, and no
+  model is asked.
+- Titles are unique in an agent's store, and Hermes refuses a rename to
+  one that is taken (`Title '...' is already in use by session ...`).
+  Only then does the plugin add a number, the way Hermes numbers a taken
+  title itself: `#2`, or one past the highest in use. Where the number
+  would run past 40 characters, a shorter cut is tried first.
+- A title with no clean cut is left as Hermes wrote it: one whose
+  second word is a path too long to keep, say, where the cut would leave
+  a single word.
+- A title typed by hand in the few seconds between Hermes storing its
+  own and the plugin's rename landing is overwritten by the cut. The
+  rename goes through `hermes sessions rename`, which cannot check what
+  it replaces. After that one rename the plugin never touches the chat
+  again.
+
+It leaves alone:
+
+- **The placeholder.** A rename can only be stored as `user`, and Hermes
+  never replaces a `user` title with its own. Until December 2026 this
+  plugin renamed whatever title it found within 30 seconds of the first
+  turn, which was nearly always the placeholder, to three lowercase
+  words and a random number. That shut the model's title out for good,
+  and it is where names such as `can-you-look-508` came from.
+- **A title typed by hand**, in the dashboard, with `/title` or with
+  `hermes sessions rename`.
+- **Sessions that are not conversations**, told by the `source` Hermes
+  stores for each: `cron`, `subagent`, `api_server` (the voice line,
+  which its bridge names), `webhook`, `kanban`, `acp`, `oneshot` and
+  `tool`.
+
+Hermes has no hook for "a title was stored". The plugin listens for the
+one that fires when the title model has answered, `post_auxiliary_call`,
+which carries the id of the session whose turn asked. It then reads
+that session's row twice a second, for up to 30 seconds, until the
+model's title is there; storing it is the next thing Hermes does. If
+none arrives in that time, because Hermes turned the answer down, the
+plugin writes one line to
+`logs/session-title-clamp-debug.log` in that agent's home and the
+session keeps its placeholder. Hermes tries again on the second and
+third message of a chat, and each try reaches the plugin the same way.
+A prompt rebuild in a continuing chat (a model switch, a changed working
+directory) does not reach it at all.
+
+The store cannot tell a title the plugin wrote from one the owner
+typed, since both are `user`. So the plugin keeps the ids it renamed in
+`session-title-clamp.json` in each agent's home, and its log has a line
+for every title it cut.
+
+Titles that were there before this are not rewritten. A session named
+`can-you-look-508` keeps that name until somebody renames it.
+
+### Nothing is deleted by age
+
+Hermes can delete old sessions by itself. With `sessions.auto_prune`
+true the gateway, about once a day, permanently deletes every ended
+session that has been idle for `sessions.retention_days`, archived ones
+included. Only a pinned session is kept. The default agent had that on,
+at 90 days, until the owner switched it off on 2026-12-22. Memory Wiki's
+pages and daily logs are built from session history, so a session that
+is deleted is gone from there too.
+
+[`sessions.yaml`](./sessions.yaml) declares `sessions.auto_prune: false`,
+so that an apply puts it back after a config rewrite, or anything else,
+switches it on. It declares nothing more:
+
+- The other `sessions` keys in the live config do nothing while it is
+  off, and are left as they are.
+- `sessions.auto_archive` is deliberately not declared. The owner left
+  it off, and it is the key the dashboard's "Archive after" control
+  writes. A value in this folder would overwrite that control's setting
+  on every deploy.
+- It is for the default agent only. Coder, Homelab and Life have no
+  `sessions` block, off is Hermes' default, and the apply does not push
+  the key down to a profile. Hermes asks an agent with no `auto_prune`
+  key once, when the disk holding its `state.db` runs low, whether to
+  switch it on. Short of an edit to that agent's config, by hand or in
+  the dashboard, that question is the only way it comes on for a profile.
+
+With it off a session goes only when somebody deletes it: `hermes
+sessions delete`, `hermes sessions prune`, or the dashboard.
+
+The end-to-end check under [Health checks](#health-checks), `hermes -z`,
+stores one session for every run, with the source `oneshot`. Hermes
+leaves those out of its session lists unless asked for them. The check
+is kept as it is, because none that stores nothing sends a turn through
+Hermes itself.
+
+## Agents
+
+Each agent has a description, a name and a look. Hermes keeps them in
+the agent's own home, in `profile.yaml` and `assets/avatar.png`, and
+`hermes profile create` writes neither, so a rebuilt machine came back
+with agents that had none of the three.
+[`agents.yaml`](./agents.yaml) declares them and
+[`apply-agents.py`](./apply-agents.py) writes them, on every deploy and
+by hand:
+
+```bash
+./apply-agents.py --dry-run   # one line per change, nothing written
+./apply-agents.py --check     # read-only, any time
+```
+
+It merges, as the config apply does: only the keys `agents.yaml` stands
+for are touched, a `profile.yaml` that does not parse stops the run
+before anything is written, and the previous version of each file it
+replaces goes to `backups/config/` in that agent's home. Hermes reads
+`profile.yaml` again when the file's time, size or inode changes, so
+none of this needs a restart, and a deploy made only for `agents.yaml`
+can use `--no-restart`.
+
+**The descriptions and display names are this folder's.** A description
+is prompt text, not a label. The kanban decomposer reads all of it to
+choose who gets a task, and every Bot Chat lists each teammate on one
+line that is cut at 160 characters. Coder's old description was 295
+characters, so that line carried the first half of it. The apply counts
+the line the way Hermes builds it and refuses a description that would
+be cut. A description or a display name changed in an app is replaced
+by the next deploy, and the last check of a deploy fails if one differs.
+
+**The look is only seeded.** It is a tint and a picture, drawn for
+these four agents. A picture, because it is the one look that Hermex,
+both shells of the Webapp and the desktop app all show (round in one,
+a rounded square in another): a shape shows in Hermex and the Classic
+shell only, and the artwork that ships with the Webapp not in Hermex.
+A deploy writes the look for an agent that has none of its own and
+leaves alone one that was changed in an app, in a line that says so.
+One command puts this folder's look back over whatever is there:
+
+```bash
+./apply-agents.py --icons force
+```
+
+The pictures are the SVG files in [`agent-icons/`](./agent-icons/),
+each rendered to a 256x256 PNG that is committed, so a deploy needs no
+browser. After editing one, render them again and look at the result:
+
+```bash
+./agent-icons/render.sh       # needs google-chrome
+./apply-agents.py --icons force
+```
+
+The second command is needed because a deploy cannot tell the old
+picture on the box from one chosen in an app, and leaves it alone.
+
+A Webapp tab fetches a picture it does not have within a few seconds
+and keeps one it already has until it is reloaded. Hermex fetches again
+when the look's revision number moves, which is why every write of the
+look raises it.
+
+Two things in the apps put an old description back, and the check is
+what notices:
+
+- **The Kanban panel's "Auto" button** replaces a description with a
+  generated one, whatever was there.
+- **An Edit-agent dialog left open** in the Webapp or the desktop app
+  holds the text it opened with and sends it back when it is saved.
+  Hermex's editor does the same if the description was edited there.
+  Close them before a deploy that changes a description.
+
 ## Installing from nothing
 
 `deploy.sh` assumes an installed Hermes and stops if `~/.hermes` is
@@ -56,15 +333,13 @@ missing. What has to exist before it runs, in order:
    ([it is not derived](#the-home-channel-is-not-derived)).
 4. **The `firefly` MCP server**: its script and a venv built from its
    `requirements.txt`, under `~/.hermes/workspace/mcp/`.
-5. **The three plugins** [`gateway.yaml`](./gateway.yaml) enables.
-   Enabling is not installing; `hermes plugins install <owner/repo>`
-   is. The revisions in use on 2026-12-10:
-
-   | Plugin | Source | Revision |
-   | --- | --- | --- |
-   | `hermes-talk` | `TheSmokeDev/hermes-talk` | `7dca8ba` |
-   | `hermes-whatsapp-voice` | `ashwanthbalakrishnan5/hermes-whatsapp-voice` | `562572e` |
-   | `hermes-mobile-app-connector` | `NousResearch/hermes-official-plugins` | `4dd02de` |
+5. **The catalog plugins** [`plugins.yaml`](./plugins.yaml) declares.
+   Enabling is not installing: each one is installed with
+   `hermes -p <agent> plugins install <catalog name> --enable --yes-deps`
+   (`-p default` for the main agent), once for every agent that needs
+   it, and `plugins.yaml` gives the catalog name and the revision last
+   reviewed. `./check-plugins.py` prints the exact command for any that
+   is missing.
 
 6. **The dashboard login**: `dashboard.basic_auth` in `config.yaml`.
    See [Resetting the dashboard password](#resetting-the-dashboard-password).
@@ -166,7 +441,7 @@ status` sweep and needs `--user` on every command.
 | What | Listens on | Reached via |
 | --- | --- | --- |
 | `hermes-gateway.service`, API server | `127.0.0.1:8642` | this host only, bearer key |
-| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `tailscale serve :9119`, then `dashboard.basic_auth` |
+| `hermes-gateway.service`, dashboard | `127.0.0.1:9119` | `svc:hermes` (`https://hermes.fold-leaffish.ts.net`), then `dashboard.basic_auth` |
 | Bot Screen (Xvnc + Xfce, child of the gateway) | a Unix socket under `~/.hermes/bot-desktop/` | the dashboard and Hermex only |
 | WhatsApp bridge (child of the gateway) | `127.0.0.1:3020` | the gateway only |
 
@@ -224,13 +499,83 @@ imports Hermes modules has to be run with `venv/bin/python` from the
 checkout directory, because the managed interpreter invoked by hand does
 not have the dependencies on its path.
 
-The dashboard's path through nginx is not incidental — see
-[Appendix: why nginx is in the path](#appendix-a--the-dashboard-and-port-9119).
+How the dashboard reaches the tailnet, and why nginx was in that path
+twice and is in it no longer, is in
+[Appendix A](#appendix-a--the-dashboard-and-port-9119).
+
+### The kanban dispatcher is in the gateway too
+
+The dispatcher is the loop that starts a worker for each `ready` kanban
+task. It is not a service of its own: the gateway runs it, one tick a
+minute, over the one board (`~/.hermes/kanban.db`) that the default agent
+and the three profiles share. One dispatcher serves all four, and there
+is nothing to start. `kanban.dispatch_in_gateway` is the switch. It is on
+by default, and [`models.yaml`](./models.yaml) declares it so that an
+apply turns it back on.
+
+**There is no daemon to start.** `hermes kanban daemon` is the standalone
+form of that loop, from before the gateway had one, and it is deprecated.
+Run as it stands it prints a notice and exits without dispatching
+anything. Run with `--force` it is a second dispatcher racing the
+gateway's for claims. A task that sits in `ready` is waiting for the next
+tick, a minute at most; `hermes kanban dispatch` runs one pass by hand
+for a task that cannot wait.
+
+No Hermes command reports whether the loop is alive, and a gateway with
+it off is `active` and serves the dashboard like any other. Two things
+show it from outside:
+
+```bash
+./scripts/kanban_dispatcher_check.sh
+grep 'kanban dispatcher' ~/.hermes/logs/gateway.log | tail -5
+```
+
+[`scripts/kanban_dispatcher_check.sh`](./scripts/kanban_dispatcher_check.sh)
+looks at two things. The first is the lock a dispatching gateway takes on
+`~/.hermes/kanban/.dispatcher.lock` before its first tick and keeps: the
+gateway's main process has to hold it, on one of its own open files, as
+the kernel shows under `/proc/<pid>/fdinfo`. The lock is not the loop,
+though. The gateway takes it before the loop starts and keeps it when the
+loop's task dies. So the second is the gateway's log, from the line where
+it took the lock: the loop has to have logged its start, its task must
+not have died since, and the last ten minutes must have no failed tick
+and no `kanban dispatcher stuck` warning that a later spawn has not
+ended. The passing line says what was seen, with the time the loop
+started. Once the lock line has rotated out of the log, at 5 MB, the
+passing line reports the lock and nothing more.
+
+It also fails when the config or `HERMES_KANBAN_DISPATCH_IN_GATEWAY=0` in
+the gateway's environment turns the dispatcher off, when
+`kanban.dispatch_profiles` is set and names nobody, and when a
+`hermes kanban daemon --force` is running beside the gateway, which it
+names by process id. A `hermes pause` and a `kanban.max_spawn` of 0 hold
+every new task back; it reports them on the passing line. It starts and
+stops nothing. `deploy.sh` calls it after its restart and
+`service_health.sh` on every heartbeat, both with a `--wait` that covers
+the half minute a restarted gateway takes to reach the dispatcher.
+
+One failure can come from a healthy dispatcher. Hermes logs the stuck
+warning whenever a ready task has waited six ticks and none was started,
+and a full board does that too: eight running tasks is the cap it works
+out for this box, and a ninth that waits behind them is reported stuck
+until one of them ends.
+
+The log has `embedded in gateway (interval=60.0s)` once for every start
+of the loop and a `spawned=` line for every tick that started a task. A
+tick with nothing to do logs nothing, so a quiet log does not mean a
+stopped dispatcher.
+
+The other two keys in that block decide who gets work that names nobody.
+`orchestrator_profile` is the agent that keeps the parent task once the
+decomposer has split it into children. `default_assignee` is the agent
+given a child the decomposer cannot place, and the one the dispatcher
+gives a `ready` task that has no assignee, which it would otherwise skip
+on every tick. Both are `default`.
 
 ## Front ends
 
-Two, and they are the same server: the dashboard at `:9119` in a browser,
-and Hermex on a phone, which talks to that dashboard. Both get chat, the
+Two, and they are the same server: the dashboard at
+`https://hermes.fold-leaffish.ts.net` in a browser, and Hermex on a phone, which talks to that dashboard. Both get chat, the
 Git review pane, files and the Bot Screen. Both log in with
 `dashboard.basic_auth`.
 
@@ -273,7 +618,7 @@ Everything the server side needs is already in `~/.hermes/config.yaml`:
 
 | Key | What it is |
 | --- | --- |
-| `dashboard.public_url` | `https://snoc-beelink.fold-leaffish.ts.net:9119` — the exact address the phone uses |
+| `dashboard.public_url` | `https://hermes.fold-leaffish.ts.net` — the exact address the phone uses |
 | `dashboard.basic_auth.username` | compared exactly, case-sensitively |
 | `dashboard.basic_auth.password_hash` | scrypt; the password itself is stored nowhere |
 | `dashboard.basic_auth.secret` | signs sessions; leave it alone |
@@ -283,12 +628,11 @@ it is also what lets the dashboard accept the tailnet hostname
 (Appendix A). The gateway's listener reads `webapp.public_url`, not this
 key; [`gateway.yaml`](./gateway.yaml) keeps the two identical.
 
-In the app, add a server with the `public_url` value exactly: `https`, the
-`:9119`, no path. Not the bare hostname — 443 on this host is the Funnel
-gateway, a different service, and answers `/api/status` with 404. Type
-the credentials rather than
-accepting autofill: several unrelated logins live on this hostname at
-other ports.
+In the app, add a server with the `public_url` value exactly: `https`,
+the alias, no port and no path. Until 2026-12-21 the address was the
+node's own name, `https://snoc-beelink.fold-leaffish.ts.net:9119`; the
+dashboard now answers that with `400 Invalid Host header`, so a client
+still configured with it has to be moved, not retried.
 
 A failed attempt is recorded in `~/.hermes/logs/dashboard-auth.log` as
 `login_failure` with `invalid_credentials`, which does not say which half
@@ -492,8 +836,8 @@ serves everything, and one model serves every role:
 
 | Role | Model | Why |
 | --- | --- | --- |
-| Main agent, delegation, every auxiliary task | `Qwen4-35B-A3B-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
-| Fallback, on strix and then on `snoc-gaming` | `Qwen3.5-4B-MTP-GGUF` | A different backend (llama.cpp), loaded only when the main model has failed |
+| Main agent, delegation, every auxiliary task | `Qwen4-35B-A3B-UD-Q4_K_XL-Loom` | Resident anyway; a second resident LLM is GTT this box does not have |
+| Fallback, on strix, then `amd-laptop`, then `snoc-gaming` | `qwen3.5-4b-FLM`, then `Qwen4-35B-A3B-UD-Q4_K_XL-Loom`, then `MiniCPM5-15B-A2.5B-GGUF-Q4_K_M` | Different backends (flm, loom, llama.cpp), loaded only when the main model has failed; amd-laptop keeps the full 35B when strix is down |
 | Speech-to-text | `Whisper-Large-v3-Turbo` on strix | Needs ffmpeg there; see [Voice notes](#voice-notes-and-why-they-needed-ffmpeg-on-another-machine) |
 | Text-to-speech | `kokoro-v1` on strix | CPU-side there |
 | Image generation | `SD-Turbo` on strix | Its own slot category, loaded on demand |
@@ -504,6 +848,11 @@ on the same weights. Those are the vendor's numbers; nothing has been
 benchmarked here since September, and the models in that table
 (`Qwen3.6-35B-A3B-MTP-GGUF`, the 30B coder, `gpt-oss-20b`) are no longer
 on the server.
+
+Since 2026-12-21 the default is the `UD-Q4_K_XL` quantization of the same
+35B: the plain `Qwen4-35B-A3B-Loom` entry left strix's registry, and the
+deploy health check failed on a model nothing serves until `models.yaml`
+followed. Same family, same backend, same memory budget.
 
 ### The constraint was GTT
 
@@ -562,11 +911,22 @@ take the side-calls back for its faster first token; not revisited.
 
 ### Fallbacks
 
-Two, in order: the 4B on strix, then the 4B on `snoc-gaming`. The first
-covers `loom-serve` failing while strix is healthy, and shares no backend
-with it. The second covers losing strix. Gaming is someone's PC, off much
-of the time, with 15.2 GB under WSL2; it cannot load the 35B and holds
-nothing but that second fallback.
+Three, in order: the 4B FLM on strix, the same 35B UD quantization on
+`amd-laptop`, then MiniCPM5-15B on `snoc-gaming`. The first covers
+`loom-serve` failing while strix is healthy, and shares no backend with
+it. The second covers losing strix while keeping the full model: the
+laptop serves the same UD weights on loom with the full 1M window
+(added 2026-12-21; it has no tailnet name that resolves from the
+beelink, so the LAN address is written out, as the prometheus
+config does). The third is the last resort: gaming is someone's PC,
+off much of the time, with 15.2 GB under WSL2; it cannot load the 35B
+and holds nothing but that fallback.
+
+One asymmetry to know: the per-model timeout caps live under
+`providers.custom` and are global per model name, so the laptop's copy
+of the 35B cannot carry a shorter cap without capping the main
+model's turns too. A sleeping laptop therefore stalls a fallback turn
+up to `request_timeout_seconds` before the chain moves on.
 
 With `fallback_providers` absent there is no implicit chain, and the
 daily Homelan check failed outright on 2026-12-07 for exactly that
@@ -614,24 +974,28 @@ schema are not obvious and each has bitten here:
   `custom:lemonade` keys a hand-merge left in `providers:`, one of which
   had the 35B pointed at `snoc-gaming`.
 
-### Profiles — there is only `default`
+### Profiles — the five that were deleted
 
 Profiles under `~/.hermes/profiles/` are separate agents with their own
-`config.yaml`, inheriting **nothing** from the main config. This
-deployment has none: `assistant`, `finance`, `ops`, `orchestrator` and
-`research` were created in June 2026 and deleted on 2026-09-15, because
-none had ever been used — zero sessions and zero messages in every
-`state.db`, empty `cron/` directories, and `memories/` holding
-byte-identical copies of the same two seed files. The ~8 MB each
-occupied was the bundled skills cache, not user data.
+`config.yaml`, inheriting **nothing** from the main config. Today's
+profiles are the fleet, `coder`, `homelab` and `life`: see
+[Bot Fleet Architecture](#bot-fleet-architecture). This section is the
+history that shaped how they are declared.
+
+`assistant`, `finance`, `ops`, `orchestrator` and `research` were created
+in June 2026 and deleted on 2026-09-15, because none had ever been used —
+zero sessions and zero messages in every `state.db`, empty `cron/`
+directories, and `memories/` holding byte-identical copies of the same
+two seed files. The ~8 MB each occupied was the bundled skills cache, not
+user data.
 
 What they did cost was real: five *"shares its telegram credential with
 default"* warnings on every `hermes profile list`, and a fourth model.
 Left alone each one pinned `DeepSeek-Qwen3-8B-GGUF`, a model nothing
 else used. `profile_overrides` in `models.yaml` is what held them to the
-routed models, and it is kept (empty) rather than deleted — it is the
-thing that stops a *new* profile from silently becoming a second resident
-model.
+routed models, and it is why a profile has to be declared there before
+it is provisioned — it is the thing that stops a *new* profile from
+silently becoming a second resident model.
 
 Two config keys name a profile, and both fail soft in ways worth
 knowing, which is why `models.yaml` sets each to `default` explicitly
@@ -648,11 +1012,15 @@ anywhere. One task (`t_1f0802de`, a June smoke test) was assigned to
 `ops`; it was reassigned to `default` before the deletion, and completed
 on its next run.
 
-To add a profile back: `hermes profile create <name>`, then add it to
-`profile_overrides` in `models.yaml` naming the main model, and re-run `./deploy.sh`. Note that `hermes profile delete` is
-an unrecoverable `rm -rf` — it makes no backup — though it does clean up
-the `~/.local/bin/<name>` alias and any per-profile systemd unit. The
-`default` profile is special-cased and cannot be deleted.
+To add a profile: declare it in `profile_overrides` in `models.yaml`
+with its model, then run `./deploy.sh --profile <name>`, which provisions
+it and applies the routing. In that order: a profile made with
+`hermes profile create` and never declared gets no routing and no
+plugins from this folder, only a warning from the plugin check. Note that
+`hermes profile delete` is an unrecoverable `rm -rf` — it makes no
+backup — though it does clean up the `~/.local/bin/<name>` alias and any
+per-profile systemd unit. The `default` profile is special-cased and
+cannot be deleted.
 
 ## Credentials
 
@@ -671,6 +1039,23 @@ for the `github` MCP server. `HOMEASSISTANT_TOKEN` and
 have them, and reported as hand-placed when they do not. The units
 deliberately do **not** get `EnvironmentFile=-%h/.secrets.env`: that
 file holds seventeen credentials, and Hermes has a local shell tool.
+
+`~/.hermes/.env` is not the only copy on the box, and the others follow
+the dotfiles too:
+
+- **Each profile agent's own file**, `~/.hermes/profiles/<name>/.env`.
+  `hermes profile create` copies the default agent's file into it, and
+  a profile reads only that copy. It gets the new value of every
+  variable above that it already carries, and no variable it does not
+  have.
+- **`~/.hermes/secrets/firefly-api-token.txt`**, which the finance
+  reports, the SimpleFIN scripts and the agents read. It is rewritten
+  when it is there and holds another token; none is made where there
+  was none.
+
+Until 2026-12-23 neither was touched. The move of Firefly III to bare
+metal on 2026-12-20 made new signing keys, which ended every token
+issued before it, and the new token had to reach four files by hand.
 
 It writes only when something differs, says which variables by name,
 and keeps its last five backups in `~/.hermes/backups/config/`. It used
@@ -728,10 +1113,13 @@ the list of models it expects out of `~/.hermes/config.yaml` rather than
 carrying its own copy, so it cannot drift from the routing table.
 
 [`scripts/service_health.sh`](./scripts/service_health.sh) wraps that
-with the containers, the system units, the gateway unit, the dashboard
-port and a connection test of every MCP server. It treats a high restart
-count as a failure, because a restart-looping unit reports `active` on
-every sample (Appendix B).
+with the health address of Firefly III, the system units, the gateway
+unit, the dashboard port, the kanban dispatcher and a connection test of
+every MCP server. Firefly III runs on the host since 2026-12-20, so the
+check is one request that nginx, PHP-FPM and MariaDB must all work to
+answer, not a look at its three stopped containers.
+It treats a high restart count as a failure, because a restart-looping
+unit reports `active` on every sample (Appendix B).
 
 [`scripts/fallback_check.sh`](./scripts/fallback_check.sh) asserts the
 fallback chain is present **and** every entry resolves. `hermes fallback
@@ -741,6 +1129,10 @@ have passed it. The non-empty assert is what catches that case; the
 `hermes fallback check` call catches a stale key or a model the endpoint
 does not serve. Static mode only, so it costs no GTT. `service_health.sh`
 and `deploy.sh` both call it.
+
+[`scripts/kanban_dispatcher_check.sh`](./scripts/kanban_dispatcher_check.sh)
+is described with
+[the dispatcher](#the-kanban-dispatcher-is-in-the-gateway-too).
 
 ```bash
 ./scripts/service_health.sh        # prints HEARTBEAT_OK on success
@@ -919,8 +1311,9 @@ update the phone before the host next time.
 This is history. The dashboard was its own unit until 2026-12-06, when
 the gateway took over 9119 and began binding it from `webapp.host`. The
 drop-in and the nginx shim described below did their jobs until then and
-were both removed on 2026-12-10; `tailscale serve :9119` points straight
-at the gateway.
+were both removed on 2026-12-10; `tailscale serve` points straight at the
+gateway, and since 2026-12-21 it does so under the dashboard's own name
+([the last section](#the-tailscale-serve-entry-is-deploy-owned)).
 
 The stock unit passes `--host 0.0.0.0`, which claimed 9119 on the LAN
 address and the tailnet address as well as loopback. tailscaled needs
@@ -1004,6 +1397,32 @@ retired.
 Changing the header renames the cookies, so it signs every browser out
 once.
 
+### The `tailscale serve` entry is deploy-owned
+
+One entry carries the dashboard into the tailnet, and `deploy.sh`
+re-asserts it on every run: `svc:hermes`, a Tailscale service with its
+own virtual IP and the name `hermes.fold-leaffish.ts.net`, pointed
+straight at the gateway on `127.0.0.1:9119`.
+
+`public_url` is that same name, and the two have to move together. The
+Host guard accepts loopback and the `public_url` hostname and nothing
+else — one hostname, not a list. While `public_url` was still the node's
+name, the alias pointed at 9119 answered `/` with the auth redirect and
+400ed every authenticated path, which looks half-alive. For one night
+(2026-12-20) an nginx vhost on `127.0.0.1:9120` papered over that by
+rewriting `Host`, `Origin` and the gateway's redirects; it was the
+second shim this appendix has seen off. Making the alias the
+`public_url` removed the need for it: checked on 2026-12-21, `/login`
+and `/api/status` answer 200 through the alias and an authenticated path
+answers 401 from the auth layer, not 400 from the guard.
+
+The cost is the old address. `https://snoc-beelink.fold-leaffish.ts.net:9119`
+now gets `400 Invalid Host header`, so every client has to use the
+alias. The service resource behind the alias is defined in the tailnet
+itself (admin console, Services), so a fresh tailnet needs that step by
+hand before a deploy can configure it — `deploy.sh` prints the
+instruction if the resource is missing.
+
 ## Appendix B — a duplicate system unit that restarted 140,989 times
 
 `/etc/systemd/system/hermes.service` ran `hermes gateway` as a *system*
@@ -1025,3 +1444,118 @@ sudo systemctl disable --now hermes.service
 It should not be re-enabled while the user units are in place; `Linger=yes`
 already covers starting Hermes at boot. `service_health.sh` now fails on
 a high restart count so that this shape of problem is visible.
+
+## Bot Fleet Architecture
+
+This repository declares a Hermes bot fleet: the **default** agent plus three
+named profiles — **coder**, **homelab**, and **life**. The main agent is the
+root `~/.hermes` installation (the `default` profile is a reserved name, so
+it is never a directory under `profiles/`); the others are isolated profiles
+under `~/.hermes/profiles/<name>/`, each with its own sessions, memory, cron
+and skills.
+
+### Bot Roles
+
+| Bot | Model | Provider | Role |
+|-----|-------|----------|------|
+| **default** | `Qwen4-35B-A3B-UD-Q4_K_XL-Loom` | `snoc-strix` | Main oversight, complex debugging, architecture decisions, escalation point |
+| **coder** | `MiniCPM5-15B-A2.5B-GGUF-Q4_K_M` | `snoc-gaming` | Fast iteration, boilerplate generation, CI fixes (RX 9070 XT); falls back to `snoc-strix` when the gaming PC is off |
+| **homelab** | `qwen3.5-4b-FLM` | `snoc-strix` | Quick home lab lookups over a shell: service status, disk space, recent logs |
+| **life** | `qwen3.5-4b-FLM` | `snoc-strix` | General chat and web lookups for everyday personal questions |
+
+That is what the agents are today, not what was planned for them on
+2026-12-20. Homelab and Life have no MCP servers and no scheduled jobs,
+and the stock skills for Docker, Grafana, Firefly III, the calendar and
+Home Assistant are not installed on them. The default agent holds the MCP
+servers, those skills, WhatsApp and every scheduled job, so monitoring,
+finances, the calendar and the morning briefing are its work. The
+descriptions the models route by say the same, and are in
+[`agents.yaml`](./agents.yaml).
+
+### Where the settings live
+
+Routing is declared once, in this repository:
+
+- `models.yaml` — `profile_overrides` routes each named profile (model,
+  provider, optional fallback); the `model:` block routes the main agent.
+  `apply-model-config.py` strips `profile_overrides` before writing the main
+  config, so one review sees every model decision in the fleet.
+- `profiles/<name>/overlay.yaml` — everything else a profile needs. Merged
+  under the routing block, so an overlay can never reroute a profile.
+
+`~/.hermes/profiles/<name>/config.yaml` is generated from those two and is
+never edited in place; the next apply rewrites it. `SOUL.md`, `skills/`,
+`sessions/` and the wrapper script are provisioned by `hermes profile create`
+and are not this repository's to own.
+
+What each agent is for and is called is in [`agents.yaml`](./agents.yaml),
+and goes into each agent's `profile.yaml`, not its `config.yaml`. See
+[Agents](#agents).
+
+### Deployment
+
+```bash
+# Provision (hermes profile create) and configure every fleet profile
+./hermes/deploy.sh --profile-all
+
+# The same for one profile; an undeclared name is refused
+./hermes/deploy.sh --profile coder
+
+# Ordinary deploy: re-asserts the main config and any profiles that exist,
+# and skips the ones that were never provisioned
+./hermes/deploy.sh
+```
+
+A profile no overlay names is exactly how a second resident model appears,
+which is why provisioning refuses undeclared names and `apply-model-config.py`
+skips profiles that have no `config.yaml`.
+
+The first deploy of a new profile ends with a plugin failure: the deploy
+copies in the plugins this folder carries and enables what `plugins.yaml`
+gives every agent, but it never installs from the catalog. Run the
+command the check prints (today that is
+`hermes -p <name> plugins install hermes-memory-wiki --enable --yes-deps`)
+and then `./deploy.sh` again.
+
+### CLI
+
+```bash
+coder chat                        # the wrapper hermes profile create installs
+hermes -p coder chat              # or through the main CLI
+hermes -p coder chat -q 'Reply: OK'   # quick model check
+```
+
+### Model Constraints
+
+- `minimum_context_length: 32768` is pushed into every profile from the
+  shared `agent:` block, so a profile can never settle below the floor the
+  cross-host fallback needs.
+- `supports_vision` follows each profile's own model and provider: claiming
+  vision on a text-only model makes Hermes send image parts the endpoint
+  rejects. The lookup is under the profile's own provider — the coder bot
+  routes to `snoc-gaming`, whose models table is a different one.
+- The main agent keeps the three-entry fallback chain (the strix 4B, then
+  amd-laptop's copy of the 35B, then the gaming 15B); the coder profile
+  carries its own single fallback to `snoc-strix`, because its primary
+  host is the one that is often powered off. Image generation
+  (`Flux-2-Klein-4B`) is a separate Lemonade slot, not a profile concern.
+
+### Delegation routes
+
+The `advanced-delegation` plugin (enabled in [`plugins.yaml`](./plugins.yaml))
+gives `delegate_task` per-child routing, declared in `models.yaml` under
+`delegation.backend` / `delegation.backends` so every apply re-asserts it:
+
+- **Model routes** (the active mode): `fast` runs a child on the 4B FLM,
+  which serves from strix's **NPU** — a compute unit beside the GPU, so
+  delegated work there does not slow the main model; `code` runs it on
+  MiniCPM5-15B on snoc-gaming with the strix 4B as the route's own
+  fallback; a task that picks no route runs on the parent's model, the
+  resident 35B.
+- **Profile routes** (configured; `/delegation` switches to them): a child
+  runs *as* coder, homelab or life, with that profile's own config, skills
+  and fallback chains.
+
+Route edits made through `hermes delegation config` land in the live
+config; the next `./deploy.sh` overwrites them from `models.yaml`, like
+everything else here.

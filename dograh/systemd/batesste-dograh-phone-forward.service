@@ -1,0 +1,22 @@
+# Exposes the loopback-only Phone bridge to the dograh-api container on
+# docker0's address (172.17.0.1). The tailnet has no route to that
+# address. The LAN is not kept out by the address alone: Linux accepts a
+# packet for any of its addresses on any interface, so a LAN machine that
+# routes 172.17.0.1 here reaches this port. The bridge's Bearer auth,
+# which passes through untouched, is the guard. Verified container->host
+# reachable on 2026-12-21. The bridge itself stays 127.0.0.1-only.
+# Installed by dograh/deploy.sh -- this repo is the source of truth.
+[Unit]
+Description=dograh Phone bridge forward (172.17.0.1:8787 -> 127.0.0.1:8787)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/socat TCP-LISTEN:8787,bind=172.17.0.1,fork,reuseaddr TCP:127.0.0.1:8787
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

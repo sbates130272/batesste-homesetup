@@ -65,6 +65,7 @@ datacenter
 datasource
 datasources
 dBm
+DB's
 DBs
 Dedup
 denylist
@@ -81,6 +82,8 @@ DKMS
 DNS
 Docker's
 Dockerfile
+Dograh
+dograh
 dotfiles
 dpkg
 Dpkg
@@ -101,6 +104,9 @@ exporter
 exporters
 FHSA
 filesystem
+FLM
+flm
+fpm
 GDDR
 geomap
 gfx
@@ -149,6 +155,7 @@ https
 hwmon
 Hyper
 IAM
+IANA
 icloud
 iCloud
 idempotently
@@ -204,6 +211,7 @@ md
 mDNS
 MemAvailable
 MiB
+MiniCPM
 mistyped
 MoE
 mountpoint
@@ -250,6 +258,7 @@ passthrough
 PBKDF
 PCIe
 perf
+php
 PIDs
 pids
 pigz
@@ -260,6 +269,7 @@ Podman
 podman
 postinst
 ppp
+pre
 prometheus
 PromQL
 Promtail
@@ -329,6 +339,7 @@ subagents
 subdirectory
 sudo
 superblock
+sury
 symlink
 symlinks
 sysctl
@@ -350,6 +361,7 @@ timemachine
 timeseries
 Tizen
 TLS
+TODO
 tok
 tokenless
 toolset
@@ -360,8 +372,10 @@ TTLs
 TTS
 TUI
 TXT
+UD
 UI
 UID
+uid
 UIDs
 UIs
 unallocated
@@ -444,3 +458,10 @@ lemond
 backends
 ffmpeg
 transcodes
+NPU
+iGPU
+params
+strix's
+decomposer
+SVG
+PNG

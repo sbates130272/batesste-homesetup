@@ -18,6 +18,13 @@
 # It also pins API_SERVER_HOST to loopback and writes the tailnet proxy
 # exemption; neither is a secret, both live in the same file.
 #
+# ~/.hermes/.env is not the only copy on the box. Each profile agent has
+# a file of its own under profiles/<name>/, and a few scripts and the
+# agents read the Firefly token from secrets/firefly-api-token.txt. Both
+# follow the dotfiles too: a profile's file gets the new value of every
+# variable above that it already carries, and the token file is rewritten
+# when it is there and holds another token.
+#
 # Only the personal token is projected. GH_TOKEN_STEBATES_AMDENG is AMD's
 # and stays out of the agent's reach; sbates130272 is the account Hermes
 # should ever act as.
@@ -110,25 +117,38 @@ else
   echo "warning: could not reach $GITHUB_API -- syncing without verification" >&2
 fi
 
-# Everything below edits a private copy and compares it with the live
-# file at the end. Until December 2026 this wrote a backup on every run,
+# Everything below edits private copies and compares them with the live
+# files at the end. Until December 2026 this wrote a backup on every run,
 # changed or not, and a dozen had piled up beside the live file, each
 # holding a full set of keys.
 WORK=$(mktemp); chmod 600 "$WORK"
-trap 'rm -f "$WORK" "$WORK.new"' EXIT
+SCRATCH=("$WORK" "$WORK.new")
+trap 'rm -f "${SCRATCH[@]}"' EXIT
 cat "$HERMES_ENV" > "$WORK"
 
-set_var() {
-  local name="$1" value="$2"
-  if grep -q "^${name}=" "$WORK"; then
+put_var() {  # put_var <file> <name> <value>
+  local file="$1" name="$2" value="$3"
+  if grep -q "^${name}=" "$file"; then
     # Written via awk, not sed, so characters special to sed's
     # replacement text cannot corrupt a key.
     awk -v n="$name" -v v="$value" \
-      'index($0, n "=") == 1 { print n "=" v; next } { print }' "$WORK" > "$WORK.new"
-    cat "$WORK.new" > "$WORK"
+      'index($0, n "=") == 1 { print n "=" v; next } { print }' "$file" > "$WORK.new"
+    cat "$WORK.new" > "$file"
   else
-    printf '%s=%s\n' "$name" "$value" >> "$WORK"
+    # A file with no final newline would get the name glued to its last line.
+    [ -z "$(tail -c1 "$file")" ] || echo >> "$file"
+    printf '%s=%s\n' "$name" "$value" >> "$file"
   fi
+}
+
+# What this run projects, by name. The profiles' copies and the Firefly
+# token file are brought into line with the same values further down.
+OWNED=()
+declare -A OWNED_VALUE=()
+set_var() {
+  OWNED+=("$1")
+  OWNED_VALUE[$1]="$2"
+  put_var "$WORK" "$1" "$2"
 }
 
 # Credentials Hermes needs that this script cannot verify and that may
@@ -171,33 +191,103 @@ set_var API_SERVER_HOST 127.0.0.1
 project_optional HOMEASSISTANT_TOKEN
 project_optional FIREFLY_API_TOKEN
 
-# Names only: which variables differ from the live file.
-changed=$(awk -F= '
-  NR == FNR { if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/) live[$1] = $0; next }
-  $0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/ && live[$1] != $0 { printf "%s ", $1 }
-' "$HERMES_ENV" "$WORK")
+# differs <live file> <edited copy>: names only, the variables whose
+# lines are not the same in the two.
+differs() {
+  awk -F= '
+    NR == FNR { if ($0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/) live[$1] = $0; next }
+    $0 ~ /^[A-Za-z_][A-Za-z0-9_]*=/ && live[$1] != $0 { printf "%s ", $1 }
+  ' "$1" "$2"
+}
 
-if [ -z "$changed" ]; then
+# Every file this run would change: the live path, its edited copy and
+# the names that differ.
+TARGETS=() COPIES=() NAMES=()
+changed=$(differs "$HERMES_ENV" "$WORK")
+if [ -n "$changed" ]; then
+  TARGETS+=("$HERMES_ENV"); COPIES+=("$WORK"); NAMES+=("$changed")
+else
   echo "$HERMES_ENV already matches -- nothing to do"
+fi
+
+# A profile agent reads the file in its own directory and no other.
+# `hermes profile create` copies this one into it, and from then on the
+# copy was nobody's: a key rotated in the dotfiles reached the default
+# agent and left the profiles on the old one. Each copy gets the new
+# value of every variable it already carries. It is given no variable it
+# does not have: what a profile holds is decided where the profile is
+# made, not here.
+HOME_DIR=$(dirname "$HERMES_ENV")
+for profile_env in "$HOME_DIR"/profiles/*/"$(basename "$HERMES_ENV")"; do
+  [ -f "$profile_env" ] || continue
+  copy=$(mktemp); chmod 600 "$copy"; SCRATCH+=("$copy")
+  cat "$profile_env" > "$copy"
+  for name in "${OWNED[@]}"; do
+    if grep -q "^${name}=" "$copy"; then
+      put_var "$copy" "$name" "${OWNED_VALUE[$name]}"
+    fi
+  done
+  changed=$(differs "$profile_env" "$copy")
+  if [ -n "$changed" ]; then
+    TARGETS+=("$profile_env"); COPIES+=("$copy"); NAMES+=("$changed")
+  else
+    echo "$profile_env already matches -- nothing to do"
+  fi
+done
+
+# The reports and the SimpleFIN scripts in the agent's workspace, and the
+# agents themselves, read the Firefly token from a file of its own. It is
+# one more copy, so it follows the dotfiles as well: but only where the
+# file is already there, since whether a box has one is not decided here.
+TOKEN_FILE="${FIREFLY_TOKEN_FILE:-$HOME_DIR/secrets/firefly-api-token.txt}"
+TOKEN_STALE=0
+if [ -n "${OWNED_VALUE[FIREFLY_API_TOKEN]:-}" ] && [ -f "$TOKEN_FILE" ]; then
+  if [ "$(tr -d ' \r\n' < "$TOKEN_FILE")" = "${OWNED_VALUE[FIREFLY_API_TOKEN]}" ]; then
+    echo "$TOKEN_FILE already matches -- nothing to do"
+  else
+    TOKEN_STALE=1
+  fi
+fi
+
+if [ ${#TARGETS[@]} -eq 0 ] && [ "$TOKEN_STALE" = 0 ]; then
   exit 0
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
-  echo "--dry-run: would update: $changed"
-  echo "--dry-run: $HERMES_ENV not modified"
+  for i in "${!TARGETS[@]}"; do
+    if [ "${TARGETS[$i]}" = "$HERMES_ENV" ]; then
+      echo "--dry-run: would update: ${NAMES[$i]}"
+    else
+      echo "--dry-run: would update in ${TARGETS[$i]}: ${NAMES[$i]}"
+    fi
+  done
+  [ "$TOKEN_STALE" = 0 ] || echo "--dry-run: would update: $TOKEN_FILE"
+  echo "--dry-run: nothing modified"
   exit 0
 fi
 
-# Beside Hermes' own config backups, and only five: each one holds live
-# keys, so fewer copies is the point.
-BACKUP_DIR="$(dirname "$HERMES_ENV")/backups/config"
-mkdir -p "$BACKUP_DIR"
-cp -p "$HERMES_ENV" "$BACKUP_DIR/env.deploy.$(date +%Y%m%d-%H%M%S)"
-find "$BACKUP_DIR" -maxdepth 1 -name 'env.deploy.*' -printf '%f\n' | sort | head -n -5 \
-  | while IFS= read -r old; do rm -f "$BACKUP_DIR/$old"; done
+# Beside each agent's own config backups, and only five: each one holds
+# live keys, so fewer copies is the point.
+write_env() {  # write_env <live file> <edited copy>
+  local live="$1" copy="$2" backups
+  backups="$(dirname "$live")/backups/config"
+  mkdir -p "$backups"
+  cp -p "$live" "$backups/env.deploy.$(date +%Y%m%d-%H%M%S)"
+  find "$backups" -maxdepth 1 -name 'env.deploy.*' -printf '%f\n' | sort | head -n -5 \
+    | while IFS= read -r old; do rm -f "$backups/$old"; done
+  cat "$copy" > "$live"
+  chmod 600 "$live"
+}
 
-cat "$WORK" > "$HERMES_ENV"
-chmod 600 "$HERMES_ENV"
-
-echo "updated in $HERMES_ENV: $changed"
+for i in "${!TARGETS[@]}"; do
+  write_env "${TARGETS[$i]}" "${COPIES[$i]}"
+  echo "updated in ${TARGETS[$i]}: ${NAMES[$i]}"
+done
+if [ "$TOKEN_STALE" = 1 ]; then
+  # No backup: the dotfiles hold this value, and the one it replaces is
+  # the token that was rotated out.
+  printf '%s\n' "${OWNED_VALUE[FIREFLY_API_TOKEN]}" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  echo "updated: $TOKEN_FILE"
+fi
 echo "restart to pick it up: systemctl --user restart hermes-gateway"

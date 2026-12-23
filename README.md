@@ -314,6 +314,87 @@ rotation runbook, and the two historical fixes — the dashboard port
 collision and the duplicate system unit that had restarted 140,989
 times.
 
+# Dograh
+
+The [dograh](./dograh) folder runs [Dograh][ref-dograh], a self-hosted
+voice-agent platform, as a Docker Compose stack on the home server.
+It gives a browser on the tailnet a spoken conversation, and through a
+small bridge (`hermes-voice-bridge.py`) that conversation is with
+Hermes: the agent on the call passes what was said to the bridge, the
+bridge asks Hermes' default agent, and the answer is read out. Each
+call is a Hermes session of its own, which the bridge titles
+`Voice call, Dec 22 11:05:03` once the first answer is in; what a smoke
+test or `--test-tools` leaves behind is titled `Voice line test, ...`
+and archived, so it is not in the chat list. The
+voice line is at `https://dograh.fold-leaffish.ts.net/`, which sends
+the browser on to a page with one button, Call Hermes. That page is
+made for a phone: the Dograh editor is wider than a phone's screen
+and has no address that opens onto a call. It places the call as
+whoever is signed in to Dograh in that browser, and shows Sign in when
+nobody is. Phone calls placed by Hermes through the Hermes Talk plugin
+come after that, and need a carrier and a number.
+
+A voice call reaches Hermes with the tools it has in chat, the shell
+and file edits included, and nobody there to approve anything, by
+choice. Hermes runs a flagged command if its permanent approvals list
+covers it and refuses any other; its code-execution tool stays refused
+on a turn nobody attends unless `approvals.unattended_mode` is changed.
+The bridge's header says what else stands between a misheard sentence
+and a shell, and where to tighten it.
+
+The vendor's compose file is kept as upstream ships it, bar two
+scanner marks, and the local decisions are in an override beside it.
+The database and cache are not published at all; the three ports a
+browser needs bind to loopback and reach the tailnet through
+`tailscale serve` under the stack's own name,
+`dograh.fold-leaffish.ts.net`, which is also what gives the browser the
+HTTPS origin a microphone requires. Run the stack through `deploy.sh`,
+which also sets the image registry: it re-asserts the stack, those
+serve entries and the plugin's endpoint settings, and finishes by
+checking the path a browser actually takes. It installs the bridge as
+a user unit once the bridge has its token and Hermes has an API key;
+the Dograh side of the bridge (a credential, two tools and the
+workflow) is `hermes-voice-provision.py`, run by hand with a Dograh API
+key. That script also writes the one page behind the short address
+and the small file that tells the call page which agent to call;
+`deploy.sh` installs the call page (`voice-line/call.html`), and
+another small unit hands all three out. The call page is served on the
+same port as the UI, at `/hermes-line/`, because only a page at that
+address can use the Dograh sign-in; it holds no secret. Signing in is
+not the only way to place a call: a Dograh API key of the same
+workspace does it too, and the provisioning script's key is in a file
+on the server. The page follows five interfaces of Dograh
+(`/api/auth/oss`, `/api/config/version`, the request that creates a
+run, `/turn/credentials` and the messages on the call's socket), so
+try a call from it after every Dograh upgrade. The agent's page in the editor,
+`https://dograh.fold-leaffish.ts.net:3010/workflow/2`, stays as the
+fallback. A browser that is not on the tailnet and reaches the stack
+through SSH forwards needs one more forward,
+`-L 3478:127.0.0.1:3478`, for a call's audio: a relay in the stack
+takes it over TCP there. Such a browser opens the call page by its own
+address, `https://dograh.fold-leaffish.ts.net:3010/hermes-line/`,
+through its forward of port 3010: the short address is on port 443,
+which those forwards do not carry. The two phone units are installed
+only once the plugin's secrets are entered and
+`hermes talk phone setup` has switched Phone mode on.
+
+The stack's secrets are kept in the dotfiles, as the credentials Hermes
+reads are. There are seven: five in `dograh/.env` (the login-signing
+secret, the passwords of the database, the cache and the object store,
+and the relay's secret) and two in the bridge's own file (its token and
+the Dograh API key).
+`dograh/sync-secrets.sh` keeps the two files on the box in step with
+`~/.secrets.env`, where each has a name beginning `DOGRAH_`, and
+`deploy.sh` runs it first and checks it last. A rebuilt box is given
+the values the old one had, so a restored database still opens. One
+rule differs from the Hermes side: a value on the box is never replaced
+by a different one from the dotfiles. Some of these are bound to stored
+data (a database volume keeps the password it was first started with),
+so where the two differ the deploy stops and says which side to
+believe. The first copy into the dotfiles is one command, run by hand:
+`./sync-secrets.sh --to-dotfiles`. A box with no dotfiles deploys with
+`--skip-secrets`.
+
 # Firefly III
 
 I use [Firefly III][ref-firefly] for personal finance tracking. I have
@@ -388,4 +469,5 @@ link to the server via the instructions in main repo.
 [ref-alloy]: https://grafana.com/docs/alloy/latest/
 [ref-tailscale]: https://tailscale.com/
 [ref-harbor]: https://goharbor.io/
+[ref-dograh]: https://docs.dograh.com/
 [ref-zot]: https://zotregistry.dev/

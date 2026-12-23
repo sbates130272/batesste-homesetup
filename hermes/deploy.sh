@@ -9,8 +9,10 @@
 # `hermes update` rewrites config.yaml and regenerates the systemd units.
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
-# the model routing, the MCP servers, the gateway's listeners and plugins,
-# the credential sync, and the health scripts.
+# the model routing, the MCP servers, the gateway's listeners, that old
+# sessions are not deleted, the plugins each agent needs, what each agent
+# is for and is called, the credential sync, the health scripts, and the
+# dashboard's tailscale serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -29,11 +31,14 @@ UNITS=(hermes-gateway)
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
+                        [--profile NAME | --profile-all]
 
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
-computer-use, approval, voice and gateway overlays, the credential sync,
-and the health scripts.
+computer-use, approval, voice, gateway and sessions overlays, the plugins
+each agent needs from plugins.yaml, the agents' descriptions and names from
+agents.yaml, the credential sync, the health scripts, and the dashboard's
+tailscale serve entry.
 
 Options:
   --dry-run     Show what would change without writing anything.
@@ -41,28 +46,96 @@ Options:
                 and no environment check. Use when the dotfiles git-crypt
                 is locked and the existing key still works.
   --no-restart  Leave the units running the old config.
+  --profile NAME
+                Provision one bot-fleet profile -- \`hermes profile create\`
+                for the skeleton, then this repo's routing on top. NAME must
+                be declared in models.yaml profile_overrides.
+  --profile-all
+                The same for every profile profile_overrides declares.
   -h, --help    Show this help message.
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 DRY_RUN=false
 SKIP_KEY=false
 RESTART=true
+PROFILE_NAME=""
+PROFILE_ALL=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)    DRY_RUN=true;  shift ;;
-        --skip-key)   SKIP_KEY=true; shift ;;
-        --no-restart) RESTART=false; shift ;;
+        --skip-key)   SKIP_KEY=true;  shift ;;
+        --no-restart) RESTART=false;  shift ;;
+        --profile)
+            [[ $# -ge 2 ]] || { echo "Error: --profile needs a name" >&2; exit 1; }
+            PROFILE_NAME="$2"; shift 2 ;;
+        --profile-all) PROFILE_ALL=true; shift ;;
         -h|--help)    usage ;;
-        *) echo "Error: unknown option '$1'" >&2; usage ;;
+        *) echo "Error: unknown option '$1'" >&2; usage 2 >&2 ;;
     esac
 done
 
 run() {
     if $DRY_RUN; then echo "[dry-run] $*"; else "$@"; fi
 }
+
+# Every file this script replaces is kept first, the way the config and
+# .env writers already do. The agent edits its workspace scripts and
+# plugins in place; without this a deploy would overwrite such an edit
+# with the repo copy and leave nothing to compare against.
+BACKUP_ROOT="${HERMES_HOME}/backups/deploy/$(date +%Y%m%d-%H%M%S)"
+install_file() {  # install_file <mode> <src> <dst>
+    local mode="$1" src="$2" dst="$3" name kept
+    name="$(basename "$dst")"
+    if cmp -s "$src" "$dst"; then
+        echo "    ${name} (unchanged)"
+        return 0
+    fi
+    if [[ -e "$dst" ]]; then
+        kept="${BACKUP_ROOT}/${dst#"${HERMES_HOME}"/}"
+        echo "    ${name} (replaced; previous copy: ${kept})"
+        run mkdir -p "$(dirname "$kept")"
+        run cp -p "$dst" "$kept"
+    else
+        echo "    ${name}"
+    fi
+    run install -m "$mode" "$src" "$dst"
+}
+
+# The agents the plugin check covers: the default one, then every profile
+# models.yaml declares that is provisioned here. check-plugins.py owns
+# that definition, so the listings collected below are for the same agents
+# it checks.
+agent_names() {
+    "${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" --agents
+}
+
+# Every agent's plugins against plugins.yaml. Read-only. check-plugins.py
+# works from files; what Hermes itself reports for each agent is added so
+# that a plugin the config enables but Hermes does not list fails too.
+# Returns non-zero if a needed plugin is missing or off.
+check_plugins() {
+    local name names file rc=0 args=()
+    names="$(agent_names)" || { echo "    could not list the agents" >&2; return 1; }
+    LISTINGS="$(mktemp -d)"
+    while IFS= read -r name; do
+        [[ -n "${name}" ]] || continue
+        file="${LISTINGS}/${name}.json"
+        # Always by name, the default agent too: a bare `hermes` follows
+        # whatever `hermes profile use` last set.
+        "${HERMES_BIN}" -p "${name}" plugins list --json > "${file}" 2>/dev/null < /dev/null || true
+        args+=(--list-json "${name}=${file}")
+    done <<<"${names}"
+    "${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" "${args[@]}" | sed 's/^/    /' || rc=1
+    rm -rf "${LISTINGS}"
+    LISTINGS=""
+    return "${rc}"
+}
+# An interrupted deploy must not leave the listings behind.
+LISTINGS=""
+trap '[[ -z "${LISTINGS}" ]] || rm -rf "${LISTINGS}"' EXIT
 
 if [[ ! -d "${HERMES_HOME}" ]]; then
     echo "Error: ${HERMES_HOME} does not exist -- Hermes is not installed here." >&2
@@ -97,11 +170,75 @@ else
     "${SCRIPT_DIR}/check-env.sh" | sed 's/^/    /' || ENV_OK=false
 fi
 
+# Bot fleet: the profiles models.yaml profile_overrides declares.
+# `hermes profile create` provisions the skeleton (SOUL.md, skills,
+# identity, a wrapper script); apply-model-config.py below asserts this
+# repo's routing onto it. A plain deploy touches only profiles that
+# already exist -- provisioning is opt-in, and an undeclared name is
+# refused: an unrouted profile is how a second resident model appears.
+fleet_names() {
+    python3 - "${SCRIPT_DIR}/models.yaml" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as f:
+    doc = yaml.safe_load(f) or {}
+for name in doc.get("profile_overrides") or {}:
+    if name != "default":  # reserved: the main agent, routed by the model block
+        print(name)
+PY
+}
+
+profile_declared() {
+    python3 - "${SCRIPT_DIR}/models.yaml" "$1" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as f:
+    doc = yaml.safe_load(f) or {}
+sys.exit(0 if sys.argv[2] in (doc.get("profile_overrides") or {}) else 1)
+PY
+}
+
+if [[ -n "$PROFILE_NAME" || "$PROFILE_ALL" == true ]]; then
+    if $PROFILE_ALL; then
+        mapfile -t fleet < <(fleet_names)
+    else
+        profile_declared "$PROFILE_NAME" || {
+            echo "Error: '$PROFILE_NAME' is not declared in models.yaml profile_overrides." >&2
+            echo "       Declare it there first -- routing is not optional." >&2
+            exit 1
+        }
+        fleet=("$PROFILE_NAME")
+    fi
+    echo "==> Ensuring the fleet profiles exist: ${fleet[*]}"
+    for name in ${fleet[@]+"${fleet[@]}"}; do
+        if [[ -f "${HERMES_HOME}/profiles/${name}/config.yaml" ]]; then
+            echo "    ${name} (already provisioned)"
+            continue
+        fi
+        echo "    ${name}: hermes profile create"
+        run "${HERMES_BIN}" profile create "$name"
+    done
+fi
+
 echo "==> Applying the config overlays..."
+# The same home the plugin copy and the plugin check use below.
+APPLY_ARGS=(--config "${HERMES_HOME}/config.yaml" --profiles "${HERMES_HOME}/profiles")
+[[ -z "$PROFILE_NAME" ]] || APPLY_ARGS+=(--profile "$PROFILE_NAME")
 if $DRY_RUN; then
-    "${SCRIPT_DIR}/apply-model-config.py" --dry-run | sed 's/^/    /'
+    "${SCRIPT_DIR}/apply-model-config.py" --dry-run ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"} | sed 's/^/    /'
 else
-    "${SCRIPT_DIR}/apply-model-config.py" | sed 's/^/    /'
+    "${SCRIPT_DIR}/apply-model-config.py" ${APPLY_ARGS[@]+"${APPLY_ARGS[@]}"} | sed 's/^/    /'
+fi
+
+# What each agent is for and what it is called (agents.yaml), which
+# models read to route work, and a first look for an agent that has none.
+# `hermes profile create` writes none of it, so this comes after the
+# profiles above exist. A look that was set in an app is left alone.
+# Nothing here needs the restart: Hermes reads a profile.yaml again
+# whenever the file changes.
+echo "==> Applying the agents' descriptions, names and looks..."
+if $DRY_RUN; then
+    "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" --dry-run | sed 's/^/    /'
+else
+    "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" | sed 's/^/    /'
 fi
 
 # The agent calls these by absolute path from cron jobs and from chat, so
@@ -111,14 +248,27 @@ echo "==> Installing workspace health scripts..."
 run mkdir -p "${WORKSPACE_SCRIPTS}"
 for f in "${SCRIPT_DIR}"/scripts/*.sh; do
     [[ -f "$f" ]] || continue
-    name="$(basename "$f")"
-    if cmp -s "$f" "${WORKSPACE_SCRIPTS}/${name}"; then
-        echo "    ${name} (unchanged)"
-        continue
-    fi
-    echo "    ${name}"
-    run install -m 0755 "$f" "${WORKSPACE_SCRIPTS}/${name}"
+    install_file 0755 "$f" "${WORKSPACE_SCRIPTS}/$(basename "$f")"
 done
+
+# The plugins whose source is in plugins/ here (plugins.yaml, source:
+# local), copied into the plugins/ directory of every agent that needs
+# them -- each agent, the default one and every profile, loads plugins
+# from its own. Hermes cannot restore these from a catalog. plugins.yaml
+# keeps them in each agent's plugins.enabled; this keeps their files.
+# (~/.hermes/skills/session-title-clamp is an abandoned first draft of
+# one of them that nothing loads.)
+echo "==> Installing the plugins this repo carries..."
+local_targets="$("${SCRIPT_DIR}/check-plugins.py" --home "${HERMES_HOME}" --local-targets)"
+while IFS=$'\t' read -r key src dst; do
+    [[ -n "${key}" ]] || continue
+    echo "    ${key} -> ${dst}"
+    run mkdir -p "${dst}"
+    for f in "${src}"/*; do
+        [[ -f "$f" ]] || continue
+        install_file 0644 "$f" "${dst}/$(basename "$f")"
+    done
+done <<<"${local_targets}"
 
 # The rooms and devices the agent is told about, generated from
 # ../house/inventory.yaml. Installed into the skill that already holds
@@ -127,15 +277,45 @@ HOUSE_MD="${SCRIPT_DIR}/../house/generated/house.md"
 SKILL_REFS="${HERMES_HOME}/skills/custom/homesetup-reference/references"
 if [[ -f "${HOUSE_MD}" && -d "${SKILL_REFS}" ]]; then
     echo "==> Installing the house reference..."
-    if cmp -s "${HOUSE_MD}" "${SKILL_REFS}/house.md"; then
-        echo "    house.md (unchanged)"
-    else
-        echo "    house.md"
-        run install -m 0644 "${HOUSE_MD}" "${SKILL_REFS}/house.md"
+    install_file 0644 "${HOUSE_MD}" "${SKILL_REFS}/house.md"
+fi
+
+# The dashboard's way into the tailnet: svc:hermes, a Tailscale service
+# with its own virtual IP and the name hermes.fold-leaffish.ts.net,
+# pointed straight at the gateway on 127.0.0.1:9119. webapp.public_url
+# in gateway.yaml is that same name, and it has to be: the Host guard
+# (GHSA-ppp5-vxwm-4cf7) accepts loopback and the public_url hostname and
+# nothing else, so no other tailnet name reaches the dashboard and no
+# proxy is needed to rewrite one. The service resource itself is defined
+# in the tailnet (admin console), which this cannot create.
+echo "==> Asserting the tailscale serve entry..."
+svc_hermes="$(tailscale serve get-config --service=svc:hermes 2>/dev/null || true)"
+if grep -q "127.0.0.1:9119" <<<"${svc_hermes}"; then
+    echo "    svc:hermes (present)"
+else
+    echo "    svc:hermes: pointing at the gateway"
+    # The CLI form, not `set-config`: set-config infers the serve scheme
+    # from the target and refuses an http target on 443 ("already
+    # serving https"). --bg is the default when --service is set.
+    if ! run tailscale serve --service=svc:hermes --https=443 http://127.0.0.1:9119; then
+        echo "    svc:hermes: FAILED -- the service resource may not exist in"
+        echo "    this tailnet. Create a service named 'hermes' in the Tailscale"
+        echo "    admin console (Services), then re-run this deploy."
+        SERVE_OK=false
     fi
 fi
 
 if $DRY_RUN; then
+    # As things stand now, before anything a real deploy would change: a
+    # name missing from plugins.enabled, or a missing plugin this repo
+    # carries, is one the deploy is about to restore. A missing catalog
+    # plugin is not: it has to be installed by hand with the command shown.
+    echo "==> Plugins, as they are now..."
+    check_plugins || true
+    # The same for the kanban dispatcher: the gateway that is up now,
+    # against the config before the apply above. Read-only.
+    echo "==> Kanban dispatcher, as it is now..."
+    "${SCRIPT_DIR}/scripts/kanban_dispatcher_check.sh" | sed 's/^/    /' || true
     echo "==> Dry run complete. Nothing was written."
     exit 0
 fi
@@ -173,6 +353,11 @@ if ! ${ENV_OK:-true}; then
     STATUS=1
 fi
 
+if ! ${SERVE_OK:-true}; then
+    echo "    tailscale serve: not fully asserted (see above)"
+    STATUS=1
+fi
+
 # The health check is the real verification: a unit can be active while
 # every model call it makes comes back 401.
 if ! "${SCRIPT_DIR}/scripts/lemonade_health.sh" | sed 's/^/    /'; then
@@ -183,6 +368,55 @@ fi
 # config rewrite can drop it -- `hermes fallback check` alone exits 0 on an
 # empty chain, so fallback_check.sh asserts it is present AND ready.
 if ! "${SCRIPT_DIR}/scripts/fallback_check.sh" | sed 's/^/    /'; then
+    STATUS=1
+fi
+
+# The delegation routes are a decision this repo owns too (models.yaml,
+# delegation.backends), and the rewrite that dropped fallback_providers
+# once can drop them the same way. Assert they are in the live config,
+# not merely written by the apply above.
+if ! python3 - "${HERMES_HOME}/config.yaml" <<'PY'
+import sys, yaml
+c = yaml.safe_load(open(sys.argv[1])) or {}
+d = c.get("delegation") or {}
+routes = {o.get("name")
+          for o in ((d.get("backends") or {}).get("model_map") or {}).get("options") or []}
+sys.exit(0 if d.get("backend") == "model_map" and {"fast", "code"} <= routes else 1)
+PY
+then
+    echo "    delegation routes: backend or fast/code missing from the live config"
+    STATUS=1
+fi
+
+# The plugins are the other thing a rewrite drops without a word: for a
+# plugin installed from the catalog or from this folder, plugins.enabled
+# in the agent's config.yaml is all that makes it load. Every agent is
+# checked against plugins.yaml, from its files and from what Hermes
+# itself reports.
+if ! check_plugins; then
+    STATUS=1
+fi
+
+# The descriptions are prompt text, and one click on the Kanban panel's
+# "Auto" button replaces one with a generated text. A description or a
+# display name that is not agents.yaml's fails here; a look changed in an
+# app is only noted.
+if ! "${SCRIPT_DIR}/apply-agents.py" --home "${HERMES_HOME}" --check | sed 's/^/    /'; then
+    STATUS=1
+fi
+
+# The kanban dispatcher runs inside the gateway (models.yaml, kanban),
+# and a gateway with it switched off is active and serves the dashboard
+# like any other, while every task waits in `ready`. Nothing is started
+# for this: `hermes kanban daemon` is the deprecated standalone form, and
+# one found running beside the gateway fails the deploy, because the two
+# race for claims and only its owner can say whether to stop it. The
+# wait is for a gateway restarted above, which answers on 9119 before it
+# starts the dispatcher.
+dispatcher_wait=()
+if $RESTART; then dispatcher_wait=(--wait 90); fi
+if ! "${SCRIPT_DIR}/scripts/kanban_dispatcher_check.sh" ${dispatcher_wait[@]+"${dispatcher_wait[@]}"} \
+        | sed 's/^/    /'; then
     STATUS=1
 fi
 

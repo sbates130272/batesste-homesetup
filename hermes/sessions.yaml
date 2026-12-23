@@ -1,0 +1,33 @@
+# Whether Hermes deletes old sessions. It does not.
+#
+# Apply it with ./apply-model-config.py.
+#
+# sessions.auto_prune is Hermes' delete-by-age. While it is true the
+# gateway, about once a day, permanently deletes every ended session
+# that has been idle for sessions.retention_days: its messages, its
+# transcript files, all of it. A session that was archived goes the same
+# way; only a pinned one is kept. The default agent had it on, at 90
+# days, until the owner switched it off on 2026-12-22.
+#
+# Memory Wiki's pages and daily logs are built from session history, so
+# what a prune deletes is gone from there as well.
+#
+# Off is also Hermes' default. It is written down here so that an apply
+# puts it back after a config rewrite, or anything else, sets it to true.
+#
+# One key and no more. The other sessions keys in the live config
+# (retention_days, min_interval_hours, vacuum_after_prune) do nothing
+# while this is false, and are left as they are. auto_archive is
+# deliberately NOT declared: the owner left it off, and it is the key
+# the dashboard's "Archive after" control writes. A value here would
+# overwrite that control's setting on every deploy.
+#
+# The default agent only. Coder, Homelab and Life have no sessions block
+# and with no key Hermes deletes nothing, so there is nothing to switch
+# off there. The apply does not push this file down to a profile. The
+# one way it comes on for a profile is Hermes' own question: an agent
+# with no auto_prune key is asked once, when the disk holding its
+# state.db runs low, whether to switch it on. That is the owner's to
+# answer.
+sessions:
+  auto_prune: false

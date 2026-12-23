@@ -1,0 +1,229 @@
+# Local hardening overrides for the Dograh stack on snoc-beelink.
+#
+# docker-compose.yaml is the vendor file, kept as upstream ships it so it
+# can be refreshed without losing anything; the local decisions live
+# here. Docker Compose auto-loads this override. Deploy with ./deploy.sh,
+# always: one decision is not in this file. The vendor file's default
+# image registry is not where the images are pulled from, and deploy.sh
+# sets the real one (REGISTRY), so a bare `docker compose up` or `pull`
+# reaches for the wrong images.
+#
+# The one exception: the two lines of the vendor file that carry
+# upstream's PostHog project key end in "# pre-commit: ignore". That key
+# is public by design (it is in upstream's repository, and it identifies
+# their telemetry project, which this override turns off), but it is 43
+# random-looking characters and the secret scanner that runs before
+# every commit would refuse the file. A refresh has to put the two marks
+# back.
+#
+# Goals: run with no sudo, and bind nothing to a LAN address. postgres and
+# redis are docker-internal; the three browser-facing ports (ui/api/minio)
+# bind to 127.0.0.1 only, and `tailscale serve` carries them into the
+# tailnet over HTTPS under the stack's own Tailscale service, svc:dograh
+# (deploy.sh asserts the three entries):
+#
+#   https://dograh.fold-leaffish.ts.net:3010    UI
+#   https://dograh.fold-leaffish.ts.net:8000    API
+#   https://dograh.fold-leaffish.ts.net:19000   MinIO
+#
+# Its own name, not the node's, since 2026-12-21. amd-laptop cannot join
+# the tailnet; it reaches the stack through SSH forwards with this name
+# in its hosts file, and it must not point snoc-beelink's name at
+# loopback, because that name also carries the Funnel on 443. The same
+# three ports are still served under snoc-beelink.fold-leaffish.ts.net
+# for now; nothing in this folder creates or removes those entries.
+#
+# HTTPS is load-bearing, not just tidy: browser voice calls need
+# getUserMedia, which browsers only allow in a secure context -- https://
+# or http://localhost. Plain http on the Tailscale IP would load the UI
+# but leave the mic dead.
+#
+# Why MinIO still has a published (loopback) port:
+#   Recording/transcript playback fetches presigned MinIO URLs directly from
+#   the browser (MINIO_PUBLIC_ENDPOINT); the UI has no object-storage proxy.
+#   The vendor's remote nginx profile can keep MinIO fully internal because
+#   it proxies /voice-audio/ — the local stack ships no such proxy. Fully
+#   internal MinIO would mean recordings/transcripts 404 in the UI.
+#
+# No Cloudflare tunnel needed: it exists only for inbound telephony webhooks
+# from the internet. CLOUDFLARED_METRICS_URL is blanked below so the API
+# skips its quick-tunnel URL lookup (our backend endpoint is non-public).
+#
+# Call audio, and the relay for a browser that is not on the tailnet:
+#   A call's audio is WebRTC: UDP, straight from the browser to the api
+#   container. A tailnet device can send that. A browser that reaches this
+#   box only through SSH forwards cannot: a forward carries TCP, so the
+#   call connected and stayed silent (amd-laptop, 2026-12-21). The `turn`
+#   service below is a relay (coturn) that takes the audio over TCP on
+#   127.0.0.1:3478, which one more forward (-L 3478:127.0.0.1:3478)
+#   carries, and passes it to the api container over the Docker network.
+#   It publishes that one loopback port and nothing else, so the rule
+#   above holds. It is not the vendor's "local-turn" profile, which
+#   publishes its ports on every interface and needs a scripts/ + deploy/
+#   bundle this folder does not carry; hence a service of another name.
+#   The relay's secret is TURN_SECRET in .env, made by deploy.sh.
+#
+#   To switch it off: set ENABLE_COTURN to "false" below and run
+#   deploy.sh. Browsers are then handed no relay and the api looks for
+#   none; the container stays, unused. To take it out altogether, first
+#   `docker compose rm -sf turn` (deploy.sh does not remove a container
+#   whose service has gone), then delete the `turn` service, the
+#   `configs:` block at the end and the four relay lines of the api's
+#   environment, and run deploy.sh. TURN_SECRET has to stay in .env for
+#   as long as the `configs:` block is here.
+#
+# Note: !override is a Compose-spec merge tag (not standard YAML) — editors'
+# YAML linters flag it, but `docker compose config` accepts it. Verify with:
+#   docker compose config --format json | python3 -m json.tool | grep -A2 ports
+
+services:
+  postgres:
+    # Nothing on the host needs 5432; the api reaches it over app-network.
+    # (Vendor file publishes 0.0.0.0:5432 — dropped here.)
+    ports: !override []
+    restart: unless-stopped
+
+  redis:
+    # Internal only. (Vendor file publishes 0.0.0.0:6379 — dropped here.)
+    ports: !override []
+    restart: unless-stopped
+
+  minio:
+    # Vendor file hardcodes container_name: minio; the rest of the stack uses
+    # the default <project>-<service>-1 naming, so align it here. Service-DNS
+    # references (api's MINIO_ENDPOINT=minio:9000) are unaffected.
+    # lemond (lemonade server) already holds 0.0.0.0:9000, so MinIO moves to
+    # 19000/19001 — loopback only. The browser needs 19000 for presigned
+    # recording/transcript URLs (via the SSH tunnel when off-box).
+    container_name: dograh-minio-1
+    ports: !override
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    restart: unless-stopped
+
+  api:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Browser-facing addresses: the svc:dograh serve origins. The stack
+      # is reached from any tailnet device over HTTPS (tailscale serve,
+      # service ports 3010/8000/19000 -> 127.0.0.1), and HTTPS gives the
+      # browser the secure context getUserMedia needs. The API reports
+      # BACKEND_API_ENDPOINT at /api/v1/health and the UI reads it at
+      # runtime, so these three are the single lever for where the
+      # browser sends api/minio traffic -- whichever name the page itself
+      # was loaded from. A page opened on the old snoc-beelink name still
+      # works: it is told to call the API here, and the API allows any
+      # origin in its default (oss) mode.
+      #
+      # A browser that is not on the tailnet has to resolve this name
+      # itself; amd-laptop does, with a hosts entry and SSH forwards. To
+      # go back to tunnel-only access, set the three to
+      # http://localhost:8000 / :19000 / :3010 and re-run deploy.sh.
+      # SERVER_IP and PUBLIC_HOST are the raw Tailscale IP. Neither
+      # changes what the api offers for audio here: the vendor file runs
+      # it in its "local" environment, where no ICE candidate is filtered
+      # whatever SERVER_IP says, and TURN_HOST is set below and so is not
+      # derived from PUBLIC_HOST (see api/constants.py and
+      # api/routes/webrtc_signaling.py in the image).
+      BACKEND_API_ENDPOINT: "https://dograh.fold-leaffish.ts.net:8000"
+      MINIO_PUBLIC_ENDPOINT: "https://dograh.fold-leaffish.ts.net:19000"
+      UI_APP_URL: "https://dograh.fold-leaffish.ts.net:3010"
+      PUBLIC_HOST: "100.118.22.104"
+      SERVER_IP: "100.118.22.104"
+      # BACKEND_API_ENDPOINT is non-public, so the API would otherwise try
+      # to resolve a Cloudflare quick-tunnel URL from
+      # CLOUDFLARED_METRICS_URL (default http://cloudflared:2000/metrics)
+      # when building webhook/embed links. We deliberately run no tunnel,
+      # so empty it to skip that lookup (see api/constants.py).
+      CLOUDFLARED_METRICS_URL: ""
+      # Outbound telemetry (PostHog) off — homelab default; flip to true to
+      # match vendor behaviour.
+      ENABLE_TELEMETRY: "false"
+      # The relay (see `turn` below). With these the api hands a browser
+      # the address turn:127.0.0.1:3478 and a credential made from
+      # TURN_SECRET that is good for an hour (TURN_CREDENTIAL_TTL; the
+      # vendor's default is a day; a call that is already up is not cut
+      # when it runs out). 127.0.0.1 is the browser's own machine: on
+      # amd-laptop that is the SSH forward; on a tailnet device nothing
+      # listens there, the attempt fails at once and the call goes direct
+      # as before. The api's own attempt at that address fails the same
+      # way inside its container, so what it offers is unchanged.
+      # TURN_TLS_PORT 0: the relay speaks no TLS (the forward is the
+      # encryption), so no turns: address is handed out.
+      # FORCE_TURN_RELAY must stay false: it applies to every caller, and
+      # the api has no relay of its own, so "relay only" would leave it
+      # with nothing to offer and end every call.
+      ENABLE_COTURN: "true"
+      TURN_HOST: "127.0.0.1"
+      TURN_TLS_PORT: "0"
+      TURN_CREDENTIAL_TTL: "3600"
+      FORCE_TURN_RELAY: "false"
+    restart: unless-stopped
+
+  turn:
+    # coturn, as a TURN relay over TCP for a browser behind SSH forwards.
+    # The image's default command adds --external-ip from a lookup on the
+    # internet; this one names the config file and nothing else, so the
+    # relay address is the container's own on app-network, which is where
+    # the api container is.
+    image: coturn/coturn:4.8.0
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    # Compose does not count the content of an inline config when it
+    # decides whether a container is out of date, so a new secret or a
+    # changed rule below would leave the old relay running. deploy.sh
+    # puts a digest of that content, and of the secret, here; a change in
+    # it is a change Compose does see.
+    labels:
+      batesste.turn-config-rev: "${TURN_CONFIG_REV:-unset}"
+    configs:
+      - source: turnserver
+        target: /etc/coturn/turnserver.conf
+    networks:
+      - app-network
+    ports:
+      - "127.0.0.1:3478:3478/tcp"
+    restart: unless-stopped
+
+  ui:
+    ports: !override
+      - "127.0.0.1:3010:3010"
+    environment:
+      ENABLE_TELEMETRY: "false"
+    restart: unless-stopped
+
+configs:
+  # Written into the container by Compose; the secret comes from .env and
+  # is in no tracked file. An unset TURN_SECRET stops the deploy here: a
+  # relay with an empty secret would start, and the api would then hand
+  # out no credential, which looks from a browser like a broken forward.
+  turnserver:
+    content: |
+      listening-port=3478
+      min-port=49152
+      max-port=49200
+      realm=dograh.fold-leaffish.ts.net
+      use-auth-secret
+      static-auth-secret=${TURN_SECRET:?TURN_SECRET is not set in dograh/.env (deploy.sh makes it)}
+      fingerprint
+      no-cli
+      no-tls
+      no-dtls
+      no-multicast-peers
+      no-tcp-relay
+      log-file=stdout
+      simple-log
+      # One line for each session and what it did; without it only
+      # refusals are logged, and a call that gets no audio leaves no
+      # trace of whether the browser ever reached the relay.
+      verbose
+      # Relay only to the stack's own network, without its gateway (which
+      # is this host): a credential must not be a way to reach this
+      # host's services, the LAN or the internet through this box.
+      # deploy.sh works the range out from the network as it is
+      # (TURN_PEERS); without it, as on the very first run before the
+      # network exists, the range is all of Docker's. An allowed range
+      # wins over a denied one.
+      allowed-peer-ip=${TURN_PEERS:-172.16.0.0-172.31.255.255}
+      denied-peer-ip=0.0.0.0-255.255.255.255
+      denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff

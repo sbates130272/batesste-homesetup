@@ -1,0 +1,8 @@
+name: session-title-clamp
+description: Shortens a long model-written session title to 5 words and 40 characters
+author: Stephen Bates
+version: 2.0.0
+platforms: [cli, gateway]
+tools: []
+provides_hooks: [post_auxiliary_call]
+entry: main.py:register
