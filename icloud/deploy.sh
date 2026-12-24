@@ -25,7 +25,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 VENV="${HERMES_HOME}/venvs/icloud"
-SKILL_DIR="${HERMES_HOME}/skills/custom/apple-icloud"
+SKILL_ICLOUD="${HERMES_HOME}/skills/custom/apple-icloud"
+SKILL_CAL="${HERMES_HOME}/skills/custom/apple-calendar"
 SECRETS="${HERMES_HOME}/secrets"
 
 usage() {
@@ -82,10 +83,23 @@ fi
 run "${VENV}/bin/pip" install --quiet -r requirements.txt
 
 # ------------------------------------------------------ 3. skill files
-echo "==> apple-icloud skill (${SKILL_DIR})"
-run mkdir -p "${SKILL_DIR}/scripts"
-install_file 0644 SKILL.md "${SKILL_DIR}/SKILL.md"
-install_file 0755 scripts/icloudctl.py "${SKILL_DIR}/scripts/icloudctl.py"
+# Each skill mirrors repo layout skills/<name>/ ->
+# ~/.hermes/skills/custom/<name>/. Edit the repo copy; deploy re-asserts.
+echo "==> Hermes skills"
+for skill in apple-icloud apple-calendar; do
+    src="${SCRIPT_DIR}/skills/${skill}"
+    dst="${HERMES_HOME}/skills/custom/${skill}"
+    echo "    ${skill} -> ${dst}"
+    while IFS= read -r f; do
+        rel="${f#${src}/}"
+        case "${rel}" in
+            scripts/*) mode=0755 ;;
+            *)         mode=0644 ;;
+        esac
+        run mkdir -p "$(dirname "${dst}/${rel}")"
+        install_file "${mode}" "${f}" "${dst}/${rel}"
+    done < <(find "${src}" -type f -not -path '*__pycache__*' | sort)
+done
 
 # ----------------------------------------------------- 4. credentials
 # Never created or rewritten here. Presence + mode check only; missing
@@ -117,12 +131,23 @@ if $DRY_RUN; then
 fi
 echo "==> Verifying"
 STATUS=0
-"${VENV}/bin/python" "${SKILL_DIR}/scripts/icloudctl.py" --help >/dev/null \
+"${VENV}/bin/python" "${SKILL_ICLOUD}/scripts/icloudctl.py" --help >/dev/null \
     && echo "    icloudctl: CLI loads" \
     || { echo "    icloudctl: CLI BROKEN" >&2; STATUS=1; }
+# Calendar scripts run on the Hermes venv (its caldav/icalendar/dateutil);
+# compile-check them there so a bad deploy is caught before use.
+HPY="${HERMES_HOME}/hermes-agent/venv/bin/python"
+if [[ -x "${HPY}" ]]; then
+    if "${HPY}" -m py_compile "${SKILL_CAL}"/scripts/*.py 2>/dev/null; then
+        echo "    apple-calendar: scripts compile"
+    else
+        echo "    apple-calendar: scripts BROKEN" >&2
+        STATUS=1
+    fi
+fi
 # status is a report, never a gate: auth state is established by Stephen.
 echo "    auth status:"
-"${VENV}/bin/python" "${SKILL_DIR}/scripts/icloudctl.py" status 2>&1 \
+"${VENV}/bin/python" "${SKILL_ICLOUD}/scripts/icloudctl.py" status 2>&1 \
     | sed 's/^/      /' || true
 [[ ${STATUS} -eq 0 ]] || { echo "==> Deploy finished with failures." >&2; exit 1; }
 

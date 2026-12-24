@@ -9,10 +9,13 @@ skill (CalDAV via the Hermes venv).
 
 | Path | Role |
 |------|------|
-| `scripts/icloudctl.py` | the CLI; installed to `~/.hermes/skills/custom/apple-icloud/scripts/` |
-| `SKILL.md` | the `apple-icloud` Hermes skill; installed beside the script |
+| `skills/apple-icloud/` | the `apple-icloud` Hermes skill: SKILL.md + `icloudctl.py` (photos/notes/contacts/reminders) |
+| `skills/apple-calendar/` | the `apple-calendar` Hermes skill: SKILL.md + CalDAV event scripts (run on the Hermes venv) |
 | `requirements.txt` | pinned `pyicloud` + `caldav` for the dedicated venv |
-| `deploy.sh` | idempotent re-assert: venv, CLI, skill, secret-file modes |
+| `deploy.sh` | idempotent re-assert: venv, both skills, secret-file modes |
+
+Both skills install to `~/.hermes/skills/custom/<name>/` — edit the repo
+copy, never the live one; deploy re-asserts on every run.
 
 ## Auth layers
 
