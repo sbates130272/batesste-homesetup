@@ -1,0 +1,7 @@
+# Pinned 2026-12-23 — icloud stack (icloud/deploy.sh).
+# pyicloud 2026.12.4 — photos/notes/contacts over the iCloud web session
+#   (actively maintained upstream; released 2026-12-04).
+# caldav 3.7.0 — CalDAV VTODO for reminders. (Calendar events themselves
+#   stay in the apple-calendar skill, which uses the Hermes venv's caldav.)
+pyicloud==2026.12.4
+caldav==3.7.0

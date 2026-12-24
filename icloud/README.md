@@ -1,0 +1,55 @@
+# iCloud access stack
+
+On-demand access to Stephen's Apple iCloud from the Hermes agent on
+snoc-beelink: **photos** (per-asset download, no mirror), **notes**,
+**contacts**, **reminders**. Calendar events stay in the `apple-calendar`
+skill (CalDAV via the Hermes venv).
+
+## Layout
+
+| Path | Role |
+|------|------|
+| `scripts/icloudctl.py` | the CLI; installed to `~/.hermes/skills/custom/apple-icloud/scripts/` |
+| `SKILL.md` | the `apple-icloud` Hermes skill; installed beside the script |
+| `requirements.txt` | pinned `pyicloud` + `caldav` for the dedicated venv |
+| `deploy.sh` | idempotent re-assert: venv, CLI, skill, secret-file modes |
+
+## Auth layers
+
+1. **Web session (pyicloud)** — photos, notes, contacts. One-time
+   interactive sign-in (Apple ID password + 2FA); session cookies persist
+   in `~/.hermes/secrets/icloud-session/` (mode 700) for ~2 months. The
+   password is never stored. Re-run `icloudctl.py auth` when it expires.
+2. **CalDAV app-specific password** — reminders (VTODO). Long-lived,
+   revocable, scoped; lives in
+   `~/.hermes/secrets/icloud-caldav-app-password.txt` (mode 600).
+
+Advanced Data Protection is OFF on this account, so no web-access
+consent flow is needed. Photos are **on-demand only by decision**
+(2026-12-23): no library mirror on any box — `fetch` downloads one
+asset at a time.
+
+## One-time setup (Stephen, in a terminal)
+
+1. App-specific password: appleid.apple.com → Sign-In and Security →
+   App-Specific Passwords → generate; replace
+   `~/.hermes/secrets/icloud-caldav-app-password.txt`; `chmod 600` it.
+2. Web session:
+   `~/.hermes/venvs/icloud/bin/python ~/.hermes/skills/custom/apple-icloud/scripts/icloudctl.py auth`
+
+Then `./deploy.sh` (re-runnable any time) and check `icloudctl.py status`.
+
+## Deploy
+
+`./deploy.sh [--dry-run]` — re-asserts venv + pinned deps + skill files +
+secret-file modes. Never creates or rewrites secrets; missing credentials
+are reported, not fatal.
+
+## Operational notes
+
+- Web sessions expire ~every 2 months → Stephen re-runs `auth`.
+- A CalDAV 403 with a known-good password may be an IP-level block —
+  retest from another host before debugging further.
+- `reminder-add` requires `--confirm`; everything else is read-only.
+- The repo carries no secrets; never commit cookie dirs or credential
+  files.
