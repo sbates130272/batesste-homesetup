@@ -7,12 +7,18 @@ If you encounter "Input/output error" or similar when trying to access Apple Cal
 1. **Network Connectivity**: Verify that your host can reach Apple's CalDAV servers.
    - Test connectivity: `ping caldav.icloud.com`
 
-2. **App-Specific Password**: Ensure your app-specific password is valid.
-   - You can regenerate it at [appleid.apple.com](https://appleid.apple.com)
+2. **Apple ID email first**: a uniform 403 on every authenticated request
+   (real or bogus credentials alike) means the email in `icloud-apple-id.txt`
+   is wrong — even a placeholder. Anonymous requests still get a proper 401
+   challenge; IMAP auth fails identically. Verified cause on 2026-12-24.
 
-3. **Local ICS Cache**: Check the integrity of your local ICS cache.
-   - Ensure files in `~/.calendars/icloud/` have non-zero size
-   - If cache appears empty or corrupted, CalDAV credentials are required for live data
+3. **App-Specific Password**: ensure it is valid *after* the email checks out.
+   - Format: 19 chars `xxxx-xxxx-xxxx-xxxx` (lowercase + digits).
+   - Regenerate at [account.apple.com](https://account.apple.com) → Sign-In
+     and Security → App-Specific Passwords.
+
+4. **Local ICS cache**: historical only — dead since the CalDAV-first
+   rewrite (v1.1.0); live CalDAV is the source of truth.
 
 ## Common Error Messages
 

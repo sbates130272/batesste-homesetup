@@ -288,7 +288,7 @@ def cmd_status(args) -> None:
         cals = principal.calendars()
         out["caldav_ok"] = True
         out["caldav_calendars"] = len(cals)
-        out["caldav_names"] = [getattr(c, "name", "?") for c in cals]
+        out["caldav_names"] = [cal_name_of(c) for c in cals]
     except SystemExit as exc:
         out["caldav_ok"] = False
         out["caldav_error"] = str(exc)
@@ -514,9 +514,10 @@ def dav_calendars():
         code = getattr(exc, "code", None)
         hint = ""
         if code == 403:
-            hint = (" — 403 usually means a stale/invalid app-specific "
-                    "password (regenerate at appleid.apple.com) or an "
-                    "IP-level block")
+            hint = (" — on iCloud a uniform 403 for ANY credentials means "
+                    "the Apple ID email is wrong (even a placeholder); "
+                    "check icloud-apple-id.txt first, then the app-specific "
+                    "password (regenerate at account.apple.com)")
         die(f"CalDAV auth failed ({type(exc).__name__}{hint}: {exc})")
 
 
@@ -557,19 +558,33 @@ def find_calendar(name: str):
     die(f"calendar not found: {name!r}")
 
 
+def cal_name_of(cal) -> str:
+    """Calendar display name without tripping the deprecated .name attribute."""
+    try:
+        return str(cal.get_display_name())
+    except Exception:
+        return str(getattr(cal, "name", "?"))
+
+
 def cmd_reminders(args) -> None:
     rows = []
     for cal in dav_calendars():
-        cal_name = str(getattr(cal, "name", "?"))
+        cal_name = cal_name_of(cal)
         if args.list and args.list.lower() not in cal_name.lower():
             continue
         try:
-            todos = list(cal.get_todos(include_completed=args.all))
+            # iCloud quirk (verified 2026-12-24): the server-side
+            # incomplete-only filter (include_completed=False) makes the
+            # caldav REPORT fail with a bare 500. Fetch everything and
+            # filter completed items client-side instead.
+            todos = list(cal.get_todos(include_completed=True))
         except Exception as exc:
             print(f"warn: {cal_name}: {type(exc).__name__}: {exc}", file=sys.stderr)
             continue
         for t in todos:
             f = todo_fields(t)
+            if not args.all and (f["status"] or "").upper() == "COMPLETED":
+                continue
             f["calendar"] = cal_name
             rows.append(f)
     if args.json:
@@ -600,7 +615,7 @@ def cmd_reminder_add(args) -> None:
         todo = cal.add_todo(**kwargs)
     except Exception as exc:
         die(f"add failed ({type(exc).__name__}: {exc})")
-    print(f"added to {getattr(cal, 'name', '?')}: {args.text}")
+    print(f"added to {cal_name_of(cal)}: {args.text}")
     print(f"url: {getattr(todo, 'url', '?')}")
 
 

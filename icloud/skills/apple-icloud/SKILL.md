@@ -1,7 +1,7 @@
 ---
 name: apple-icloud
 description: Use when reading iCloud photos, notes, contacts, reminders.
-version: 1.0.0
+version: 1.1.0
 author: Stephen Bates
 license: MIT
 platforms: [linux]
@@ -65,13 +65,35 @@ Downloaded photos land in `~/Downloads/icloud/` (or `--out`).
   no library mirror, no sync cron.
 - Never print or log cookie contents; the session dir is a bearer
   credential (~2 months).
-- Empty/failed reads: check `status` first. A CalDAV 403 with a
-  known-good app password may be an IP block — retest from another host.
+- Empty/failed reads: check `status` first. A uniform CalDAV 403 for ANY
+  credentials means the Apple ID email is wrong — see Troubleshooting.
 
 ## Troubleshooting
 
 - `web session expired` → Stephen re-runs `auth` in a terminal.
-- CalDAV 403 → stale app password (regenerate at appleid.apple.com) or
-  IP-level block (retest from another host, e.g. snoc-gaming).
+- **CalDAV 403 on every request (real or bogus credentials alike) → the
+  Apple ID email is wrong, not the password.** Verified 2026-12-24: a
+  placeholder email produced a uniform empty 403 while anonymous requests
+  still got a proper 401 challenge, and IMAP auth failed identically.
+  Check `~/.hermes/secrets/icloud-apple-id.txt` first. Only after the
+  email is confirmed: regenerate the app password (account.apple.com →
+  Sign-In and Security → App-Specific Passwords; format
+  `xxxx-xxxx-xxxx-xxxx`, 19 chars). IP-level block is the rare last
+  resort — retest from another host.
 - `album not found` → `albums` lists exact names/ids.
 - Stack docs: `~/Projects/batesste-homesetup/icloud/README.md`.
+
+## Verified iCloud quirks (2026-12-24)
+
+- **Reminders VTODO 500**: `get_todos(include_completed=False)` makes
+  iCloud answer a bare 500. Always fetch with `include_completed=True`
+  and filter completed items client-side (icloudctl does this).
+- **Sharding red herring**: `x-apple-user-partition` varies per request
+  (36, 67, …) — per-request sharding, not account state. The entry URL
+  `caldav.icloud.com` works; the `pNN-caldav.icloud.com` shard hosts are
+  not needed.
+- **No CardDAV**: `carddav.icloud.com` does not resolve, and the caldav
+  lib has no addressbook support. Contacts go through the pyicloud web
+  session (`icloudctl contacts`).
+- **App passwords**: 19 chars `xxxx-xxxx-xxxx-xxxx` (lowercase + digits).
+  Generating a fresh one does not fix a wrong email address.

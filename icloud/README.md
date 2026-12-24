@@ -15,7 +15,10 @@ skill (CalDAV via the Hermes venv).
 | `deploy.sh` | idempotent re-assert: venv, both skills, secret-file modes |
 
 Both skills install to `~/.hermes/skills/custom/<name>/` — edit the repo
-copy, never the live one; deploy re-asserts on every run.
+copy, never the live one; deploy re-asserts on every run. The `life`
+profile also carries both skills (manual copy into
+`~/.hermes/profiles/life/skills/apple/`); re-copy after profile rebuilds
+— deploy.sh only touches the default profile.
 
 ## Auth layers
 
@@ -34,7 +37,7 @@ asset at a time.
 
 ## One-time setup (Stephen, in a terminal)
 
-1. App-specific password: appleid.apple.com → Sign-In and Security →
+1. App-specific password: account.apple.com → Sign-In and Security →
    App-Specific Passwords → generate; replace
    `~/.hermes/secrets/icloud-caldav-app-password.txt`; `chmod 600` it.
 2. Web session:
@@ -51,8 +54,9 @@ are reported, not fatal.
 ## Operational notes
 
 - Web sessions expire ~every 2 months → Stephen re-runs `auth`.
-- A CalDAV 403 with a known-good password may be an IP-level block —
-  retest from another host before debugging further.
+- A uniform CalDAV 403 (any credentials, real or bogus) means the Apple ID
+  email is wrong — check `icloud-apple-id.txt` before touching the password
+  (verified 2026-12-24; a placeholder email cost a day of debugging).
 - `reminder-add` requires `--confirm`; everything else is read-only.
 - The repo carries no secrets; never commit cookie dirs or credential
   files.
