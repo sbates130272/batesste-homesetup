@@ -2426,6 +2426,120 @@
       "type": "timeseries"
     },
     {
+      "title": "Router Switches",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 38,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "expr": "sum(lemonade_routing_switches_total)",
+          "legendFormat": "switches",
+          "refId": "A"
+        }
+      ],
+      "id": 24,
+      "h": 7
+    },
+    {
+      "title": "Router Decisions & Switches",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "expr": "sum(lemonade_routing_decisions_total)",
+          "legendFormat": "decisions",
+          "refId": "A"
+        }
+      ],
+      "id": 24,
+      "h": 7
+    },
+    {
+      "title": "TheNoise Backend Requests",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 31,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "expr": "sum by (model_name) (rate(lemonadethenoise_requests_total[$__rate_interval]))",
+          "legendFormat": "{{model_name}}",
+          "refId": "A"
+        }
+      ],
+      "id": 24,
+      "h": 7
+    },
+    {
+      "title": "FLM Backend Requests",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 31,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "expr": "sum by (model_name) (rate(lemonade_flm_requests_total[$__rate_interval]))",
+          "legendFormat": "{{model_name}}",
+          "refId": "A"
+        }
+      ],
+      "id": 24,
+      "h": 7
+    },
+    {
+      "title": "Strata Backend Tokens",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "expr": "sum by (model_name) (rate(lemonade_strata_input_tokens_total[$__rate_interval]))",
+          "legendFormat": "{{model_name}}",
+          "refId": "A"
+        }
+      ],
+      "id": 24,
+      "h": 7
+    },
+    {
+      "title": "Strata Backend Requests",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "expr": "sum by (model_name) (rate(lemonade_strata_requests_total[$__rate_interval]))",
+          "legendFormat": "{{model_name}}",
+          "refId": "A"
+        }
+      ],
+      "id": 24,
+      "h": 7
+    },
+    {
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
