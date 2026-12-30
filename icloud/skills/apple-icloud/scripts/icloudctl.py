@@ -184,7 +184,7 @@ def cmd_auth(args) -> None:
     ensure_session_dir(create=True)
     print(f"Apple ID: {apple_id}")
     print("Password is used in-memory only and never stored.")
-    pw = getpass("Apple ID password: ")
+    pw = getpass.getpass("Apple ID password: ")
     if not pw:
         die("empty password")
 
