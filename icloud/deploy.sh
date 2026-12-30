@@ -4,8 +4,10 @@
 # SPDX-License-Identifier: MIT
 #
 # Deploy the iCloud access stack on this box: a dedicated Python venv
-# (pyicloud + caldav, pinned), the icloudctl CLI, and the apple-icloud
-# Hermes skill. Idempotent; safe to re-run after `hermes update`.
+# (pyicloud + caldav, pinned), the icloudctl CLI, the apple-icloud
+# Hermes skill (default profile AND every agent profile), and a
+# user-level systemd timer that keeps both auth layers warm. Idempotent;
+# safe to re-run after `hermes update`.
 #
 # This stack creates NO secrets of its own. It consumes two credential
 # files under ~/.hermes/secrets/ (owned by hand / the dotfiles repo):
@@ -19,6 +21,14 @@
 #   web session (pyicloud):  photos (on-demand), notes, contacts
 #   CalDAV app password:     reminders (VTODO); calendar via the
 #                            apple-calendar skill
+#
+# Keep-alive: batesste-icloud-keepalive.{service,timer} (systemd/)
+# probes both layers every 6 h -- the web probe exercises the session
+# so pyicloud re-saves refreshed cookies and re-asserts browser trust
+# -- and records the result in ~/.hermes/cache/icloud-keepalive.json,
+# which the heartbeat's service_health.sh reads. The session itself can
+# only be (re-)created interactively by Stephen; the timer keeps it
+# warm and reports its death instead of letting an agent trip over it.
 
 set -euo pipefail
 
@@ -101,6 +111,48 @@ for skill in apple-icloud apple-calendar; do
     done < <(find "${src}" -type f -not -path '*__pycache__*' | sort)
 done
 
+# ------------------------------------------------ 3b. profile skills
+# A profile agent loads skills from its OWN tree
+# (~/.hermes/profiles/<name>/skills/, category-first:
+# skills/apple/<skill>/) and never sees ~/.hermes/skills. Mirror both
+# skills into every profile that has a skills/ directory. Only the
+# skill files need copying: profiles share $HOME, so the secrets and
+# the icloud venv are already shared -- one authenticated session
+# serves every agent on the box.
+echo "==> Profile skill sync"
+PROFILES_DIR="${HERMES_HOME}/profiles"
+PROFILES_SYNCED=0
+if [[ -d "${PROFILES_DIR}" ]]; then
+    shopt -s nullglob
+    for profile_home in "${PROFILES_DIR}"/*/; do
+        profile="$(basename "${profile_home}")"
+        prof_skills="${profile_home}skills"
+        if [[ ! -d "${prof_skills}" ]]; then
+            echo "    ${profile}: no skills/ dir, skipped"
+            continue
+        fi
+        for skill in apple-icloud apple-calendar; do
+            src="${SCRIPT_DIR}/skills/${skill}"
+            dst="${prof_skills}/apple/${skill}"
+            echo "    ${profile} -> skills/apple/${skill}"
+            while IFS= read -r f; do
+                rel="${f#${src}/}"
+                case "${rel}" in
+                    scripts/*) mode=0755 ;;
+                    *)         mode=0644 ;;
+                esac
+                run mkdir -p "$(dirname "${dst}/${rel}")"
+                install_file "${mode}" "${f}" "${dst}/${rel}"
+            done < <(find "${src}" -type f -not -path '*__pycache__*' | sort)
+        done
+        PROFILES_SYNCED=$((PROFILES_SYNCED + 1))
+    done
+    shopt -u nullglob
+else
+    echo "    no ${PROFILES_DIR} -- nothing to sync"
+fi
+[[ ${PROFILES_SYNCED} -gt 0 ]] || echo "    (0 profiles synced)"
+
 # ----------------------------------------------------- 4. credentials
 # Never created or rewritten here. Presence + mode check only; missing
 # files are reported with the exact fix and the deploy still succeeds.
@@ -122,6 +174,54 @@ if [[ -d "${SECRETS}/icloud-session" ]]; then
     echo "    icloud-session/: present"
 else
     echo "    icloud-session/: absent -- 'icloudctl.py auth' creates it (interactive, Stephen)"
+fi
+
+# ------------------------------------------------- 4b. keepalive timer
+# User-level systemd units (linger is already on for this box, like the
+# dograh units). The timer fires the keepalive 5 min after boot and
+# every 6 h; the probe exercises the web session so pyicloud re-saves
+# refreshed cookies, re-asserts browser trust, and records the result
+# for the heartbeat health check. Gated on the credential files: with
+# no secrets there is nothing to keep warm, and per repo convention a
+# secret-dependent phase reports what is missing instead of failing.
+echo "==> iCloud keepalive timer (systemd user units)"
+UNIT_DIR="${HOME}/.config/systemd/user"
+KEEPALIVE_UNITS=(batesste-icloud-keepalive.service batesste-icloud-keepalive.timer)
+if [[ ! -f "${SECRETS}/icloud-apple-id.txt" || ! -f "${SECRETS}/icloud-caldav-app-password.txt" ]]; then
+    echo "    SKIPPED -- credential files missing under ${SECRETS};"
+    echo "    create them (see icloud/README.md 'One-time setup'), then re-run deploy.sh"
+else
+    CHANGED_UNITS=()
+    for u in "${KEEPALIVE_UNITS[@]}"; do
+        if [[ -f "${UNIT_DIR}/${u}" ]] && cmp -s "systemd/${u}" "${UNIT_DIR}/${u}"; then
+            echo "    ${u} unchanged"
+        else
+            echo "    ${u} -> installed"
+            CHANGED_UNITS+=("${u}")
+            run mkdir -p "${UNIT_DIR}"
+            run install -m 0644 "systemd/${u}" "${UNIT_DIR}/${u}"
+        fi
+    done
+    if [[ ${#CHANGED_UNITS[@]} -gt 0 ]]; then
+        run systemctl --user daemon-reload
+    fi
+    # Only the timer carries an [Install] section -- the service is
+    # timer-triggered, and enabling it directly would fail.
+    run systemctl --user enable --now batesste-icloud-keepalive.timer
+    # enable --now leaves an already-running timer on its old
+    # definition; only a restart picks up a changed file.
+    if [[ ${#CHANGED_UNITS[@]} -gt 0 ]]; then
+        run systemctl --user restart batesste-icloud-keepalive.timer
+    fi
+    # Seed the state file with an immediate probe so the heartbeat has
+    # something to read before the first scheduled elapse. Degraded is
+    # expected until Stephen has run `icloudctl.py auth`, so a non-zero
+    # exit here must never abort the deploy.
+    if ! run systemctl --user start batesste-icloud-keepalive.service; then
+        echo "    (first probe degraded -- expected until 'icloudctl.py auth';"
+        echo "     details: ~/.hermes/cache/icloud-keepalive.json)"
+    fi
+    echo "    timer enabled (linger is already on)"
 fi
 
 # ---------------------------------------------------------- 5. verify
@@ -157,5 +257,6 @@ echo "  1. If the CalDAV app password is stale (status shows 403): regenerate at
 echo "     appleid.apple.com (Sign-In and Security -> App-Specific Passwords)"
 echo "     and replace ${SECRETS}/icloud-caldav-app-password.txt (mode 600)."
 echo "  2. One-time web session (needs a terminal; the agent must not do this):"
-echo "     ${VENV}/bin/python ${SKILL_DIR}/scripts/icloudctl.py auth"
+echo "     ${VENV}/bin/python ${SKILL_ICLOUD}/scripts/icloudctl.py auth"
 echo "     Apple ID password + 2FA; cookies persist ~2 months, then re-run."
+echo "     The keepalive timer reports expiry via the heartbeat -- no need to watch."

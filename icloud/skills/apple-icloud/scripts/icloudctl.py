@@ -37,7 +37,9 @@ Examples
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
+import io
 import json
 import os
 import sys
@@ -249,49 +251,92 @@ def cmd_auth(args) -> None:
     print("done — sessions typically last ~2 months, then re-run: icloudctl.py auth")
 
 
-def cmd_status(args) -> None:
-    out = {"apple_id": read_apple_id()}
+KEEPALIVE_STATE = SECRETS.parent / "cache" / "icloud-keepalive.json"
 
-    # web session layer
+
+def _capture_die(fn, *args, **kwargs):
+    """Run fn; on die() (SystemExit) return (None, captured-message).
+
+    die() prints the reason to stderr and exits 1, so str(SystemExit)
+    is useless -- redirect stderr to recover the message for the state
+    file that the heartbeat health check reads.
+    """
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(buf):
+            return fn(*args, **kwargs), None
+    except SystemExit:
+        return None, buf.getvalue().strip() or "exited without message"
+
+
+def probe_auth_layers() -> dict:
+    """Probe both auth layers without dying; return a status dict.
+
+    Exercises the web session with a real (read-only) request when the
+    session directory exists -- pyicloud re-saves refreshed cookies on
+    every authenticated call, so this doubles as the cookie keep-alive
+    the systemd timer runs. Never raises: every failure becomes a field
+    in the returned dict, because callers (keepalive, status) report
+    rather than die.
+    """
+    out: dict = {}
+    out["apple_id"], err = _capture_die(read_apple_id)
+    if err:
+        out["apple_id_error"] = err
+
+    # web session layer (photos / notes / contacts)
     out["web_session_dir"] = str(SESSION_DIR)
     out["web_session_exists"] = SESSION_DIR.is_dir()
-    if out["web_session_exists"]:
-        try:
-            svc = get_web_service()
+    if out["web_session_exists"] and out.get("apple_id"):
+        svc, err = _capture_die(get_web_service)
+        if err:
+            out["web_authenticated"] = False
+            out["web_error"] = err
+        else:
             out["web_authenticated"] = True
-            out["web_trusted"] = bool(getattr(svc, "is_trusted_session", False))
+            try:
+                trusted = bool(getattr(svc, "is_trusted_session", False))
+                if not trusted:
+                    # Re-assert browser trust on an already-authenticated
+                    # session -- no password involved. If Apple wants a
+                    # code this simply fails and we report untrusted.
+                    trusted = bool(svc.trust_session()) or bool(
+                        getattr(svc, "is_trusted_session", False))
+                out["web_trusted"] = trusted
+            except Exception as exc:
+                out["web_trusted"] = False
+                out["web_trust_error"] = f"{type(exc).__name__}: {exc}"
             try:
                 out["photo_libraries"] = [n for n, _ in iter_libraries(svc)]
-            except SystemExit:
+            except (Exception, SystemExit):
                 out["photo_libraries"] = "error"
             try:
                 one = next(iter(svc.notes.recents(limit=1)), None)
                 out["notes_ok"] = True
                 out["notes_sample_title"] = (one.title if one else None)
-            except Exception as exc:
+            except (Exception, SystemExit) as exc:
                 out["notes_ok"] = False
                 out["notes_error"] = f"{type(exc).__name__}: {exc}"
-        except SystemExit as exc:
-            out["web_authenticated"] = False
-            out["web_error"] = str(exc)
     else:
         out["web_authenticated"] = False
-        out["web_error"] = "run: icloudctl.py auth"
+        out["web_error"] = ("no session dir — run: icloudctl.py auth (interactive)"
+                            if not out["web_session_exists"]
+                            else "apple id unreadable")
 
-    # CalDAV layer (validates the app-specific password)
+    # CalDAV layer (reminders VTODO + calendar via apple-calendar skill)
     try:
         import caldav
-        kw = {"url": CALDAV_URL, "username": out["apple_id"]}
-        kw["password"] = read_app_password()
-        client = caldav.DAVClient(**kw)
+        pw, err = _capture_die(read_app_password)
+        if err:
+            raise RuntimeError(err)
+        client = caldav.DAVClient(url=CALDAV_URL,
+                                  username=out.get("apple_id"),
+                                  password=pw)
         principal = client.principal()
         cals = principal.calendars()
         out["caldav_ok"] = True
         out["caldav_calendars"] = len(cals)
         out["caldav_names"] = [cal_name_of(c) for c in cals]
-    except SystemExit as exc:
-        out["caldav_ok"] = False
-        out["caldav_error"] = str(exc)
     except Exception as exc:
         out["caldav_ok"] = False
         code = getattr(exc, "code", None)
@@ -299,7 +344,45 @@ def cmd_status(args) -> None:
         if code == 403:
             hint = " (403: stale app password, or IP-level block — retest from another host)"
         out["caldav_error"] = f"{type(exc).__name__}{hint}: {exc}"
+    return out
 
+
+def cmd_keepalive(args) -> None:
+    """Probe both layers, record state, exit non-zero when degraded.
+
+    Run by the batesste-icloud-keepalive timer (icloud/deploy.sh).
+    Exit codes: 0 healthy, 2 web session down, 3 CalDAV down,
+    4 both down. The probe itself exercises the web session so pyicloud
+    re-saves refreshed cookies — that is the keep-alive.
+    """
+    out = probe_auth_layers()
+    out["checked_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    web_ok = bool(out.get("web_authenticated"))
+    cal_ok = bool(out.get("caldav_ok"))
+    if web_ok and cal_ok:
+        code = 0
+    elif not web_ok and not cal_ok:
+        code = 4
+    elif not web_ok:
+        code = 2
+    else:
+        code = 3
+    out["exit_code"] = code
+    out["healthy"] = code == 0
+
+    KEEPALIVE_STATE.parent.mkdir(parents=True, exist_ok=True)
+    KEEPALIVE_STATE.write_text(json.dumps(out, indent=2, default=str) + "\n")
+    os.chmod(KEEPALIVE_STATE, 0o600)  # carries the Apple ID email
+
+    emit(out, args.json,
+         f"icloud keepalive: {'healthy' if code == 0 else f'degraded (exit {code})'}\n"
+         + "\n".join(f"  {k}: {v}" for k, v in out.items()))
+    sys.exit(code)
+
+
+def cmd_status(args) -> None:
+    out = probe_auth_layers()
     emit(out, args.json,
          "\n".join(f"{k}: {v}" for k, v in out.items()))
 
@@ -635,6 +718,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("status", help="health-check both auth layers")
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("keepalive",
+                        help="probe both layers, record state, exit code = health "
+                             "(run by the systemd timer; exercises/refreshes cookies)")
+    sp.add_argument("--json", action="store_true")
+
     sp = sub.add_parser("albums", help="list photo libraries and albums")
     sp.add_argument("--json", action="store_true")
 
@@ -681,6 +769,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "auth": cmd_auth,
     "status": cmd_status,
+    "keepalive": cmd_keepalive,
     "albums": cmd_albums,
     "photos": cmd_photos,
     "fetch": cmd_fetch,

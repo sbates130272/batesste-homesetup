@@ -1,7 +1,7 @@
 ---
 name: apple-icloud
 description: Use when reading iCloud photos, notes, contacts, reminders.
-version: 1.1.0
+version: 1.2.0
 author: Stephen Bates
 license: MIT
 platforms: [linux]
@@ -43,6 +43,7 @@ PY=~/.hermes/venvs/icloud/bin/python
 CTL=~/.hermes/skills/custom/apple-icloud/scripts/icloudctl.py
 
 $PY $CTL status                 # health-check both auth layers
+$PY $CTL keepalive              # probe + record state (systemd timer runs this)
 $PY $CTL albums                 # photo libraries + albums + counts
 $PY $CTL photos "Family" -n 20  # list assets (id, date, size, filename)
 $PY $CTL fetch <asset-id> --album "Family"   # download ONE original
@@ -54,6 +55,27 @@ $PY $CTL reminder-add "text" --list NAME --confirm   # the only write
 ```
 
 Downloaded photos land in `~/Downloads/icloud/` (or `--out`).
+
+## Keep-alive (systemd timer, repo-owned)
+
+`batesste-icloud-keepalive.timer` (user units, installed by
+`icloud/deploy.sh`) fires `icloudctl.py keepalive` 5 min after boot and
+every 6 h. The probe exercises the web session so pyicloud re-saves
+refreshed cookies and re-asserts browser trust, validates the CalDAV
+password, and records the result in
+`~/.hermes/cache/icloud-keepalive.json` (mode 600) with an `exit_code`:
+0 healthy, 2 web session down, 3 CalDAV down, 4 both. The heartbeat's
+`service_health.sh` reads that file and fails with the remediation when
+the state is missing, stale (>13 h on an up box), or unhealthy.
+
+- All agent profiles share one session: profiles run as the same user
+  with the same `$HOME`, and deploy.sh mirrors this skill into every
+  profile's `skills/apple/` tree. No per-profile auth exists or is needed.
+- The timer keeps the session warm and reports its death; only Stephen
+  can (re-)create it — `auth` is interactive and never runs from an agent.
+- Check health cheaply from any session without touching iCloud:
+  `cat ~/.hermes/cache/icloud-keepalive.json` (last probe result) or
+  `systemctl --user list-timers batesste-icloud-keepalive*`.
 
 ## Rules
 
