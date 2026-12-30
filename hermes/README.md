@@ -29,6 +29,7 @@ of decisions that would otherwise be lost on the next update:
 | [`tests/`](./tests/) | The scripts above run against fixtures, offline; CI runs the same |
 | [`scripts/`](./scripts/) | The health checks the agent runs on a schedule |
 | [`plugins/session-title-clamp/`](./plugins/session-title-clamp/) | The plugin that shortens a long session title (see [Titles](#titles)); the repo copy is the source of truth, `deploy.sh` installs it for every agent |
+| [`skills/`](./skills/) | The skills this repo owns, installed into every agent's tree; the repo copy is the source of truth, and a profile that cannot see a skill cannot do the job it is for |
 | [`deploy.sh`](./deploy.sh) | Re-asserts all of the above, idempotently |
 
 ```bash

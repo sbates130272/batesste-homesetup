@@ -10,9 +10,9 @@
 # So this does not manage the installation, it re-asserts the handful of
 # decisions that live in this repo on top of whatever the installer left:
 # the model routing, the MCP servers, the gateway's listeners, that old
-# sessions are not deleted, the plugins each agent needs, what each agent
-# is for and is called, the credential sync, the health scripts, and the
-# dashboard's tailscale serve entry.
+# sessions are not deleted, the plugins each agent needs, the skills each
+# agent needs, what each agent is for and is called, the credential sync,
+# the health scripts, and the dashboard's tailscale serve entry.
 #
 # Everything it does is idempotent. Run it after `hermes update`, after a
 # Lemonade key rotation, and after editing models.yaml.
@@ -36,9 +36,10 @@ Usage: $(basename "$0") [--dry-run] [--skip-key] [--no-restart]
 Re-assert this repo's Hermes configuration on the local machine:
 model routing from models.yaml, the MCP servers from mcp.yaml, the
 computer-use, approval, voice, gateway and sessions overlays, the plugins
-each agent needs from plugins.yaml, the agents' descriptions and names from
-agents.yaml, the credential sync, the health scripts, and the dashboard's
-tailscale serve entry.
+each agent needs from plugins.yaml, the skills each agent needs from
+skills/, the agents' descriptions and names from agents.yaml, the
+credential sync, the health scripts, and the dashboard's tailscale serve
+entry.
 
 Options:
   --dry-run     Show what would change without writing anything.
@@ -102,6 +103,23 @@ install_file() {  # install_file <mode> <src> <dst>
         echo "    ${name}"
     fi
     run install -m "$mode" "$src" "$dst"
+}
+
+# Copy one skill tree (SKILL.md, scripts/, references/) from the repo into
+# an agent's tree, keeping the modes the repo declares: anything under
+# scripts/ is executable, everything else is not. Used for the default
+# agent and for every profile, which each load skills only from their own.
+mirror_skill_tree() {  # mirror_skill_tree <src-dir> <dst-dir>
+    local src="$1" dst="$2" f rel mode
+    while IFS= read -r f; do
+        rel="${f#"${src}"/}"
+        case "${rel}" in
+            scripts/*) mode=0755 ;;
+            *)         mode=0644 ;;
+        esac
+        run mkdir -p "$(dirname "${dst}/${rel}")"
+        install_file "${mode}" "${f}" "${dst}/${rel}"
+    done < <(find "${src}" -type f -not -path '*__pycache__*' | sort)
 }
 
 # The agents the plugin check covers: the default one, then every profile
@@ -270,6 +288,35 @@ while IFS=$'\t' read -r key src dst; do
     done
 done <<<"${local_targets}"
 
+# The skills this repo carries (skills/<category>/<skill>/), installed
+# into the default agent's tree and mirrored into every profile's. A
+# profile agent loads skills only from its own tree
+# (~/.hermes/profiles/<name>/skills/, category-first) and never sees
+# ~/.hermes/skills/, so a skill only the default agent has is invisible
+# to the fleet: the rocm-bake review runs on the coder and homelab
+# agents, and a profile that cannot see the skill cannot do the job.
+# The repo copy is the source of truth; a hand-copied profile skill
+# drifts and silently goes missing on a profile rebuild.
+echo "==> Installing the skills this repo carries..."
+for skill_src in "${SCRIPT_DIR}"/skills/*/*/; do
+    [[ -d "${skill_src}" ]] || continue
+    skill_rel="${skill_src#"${SCRIPT_DIR}"/skills/}"
+    skill_rel="${skill_rel%/}"
+    echo "    ${skill_rel} -> default agent"
+    mirror_skill_tree "${skill_src%/}" "${HERMES_HOME}/skills/${skill_rel}"
+    prof_base="${HERMES_HOME}/profiles"
+    if [[ -d "${prof_base}" ]]; then
+        shopt -s nullglob
+        for profile_home in "${prof_base}"/*/; do
+            profile="$(basename "${profile_home}")"
+            [[ -d "${profile_home}skills" ]] || continue
+            echo "    ${skill_rel} -> ${profile}"
+            mirror_skill_tree "${skill_src%/}" "${profile_home}skills/${skill_rel}"
+        done
+        shopt -u nullglob
+    fi
+done
+
 # The rooms and devices the agent is told about, generated from
 # ../house/inventory.yaml. Installed into the skill that already holds
 # the service map; the skill itself lives only on this box.
@@ -342,6 +389,20 @@ for unit in "${UNITS[@]}"; do
     echo "    ${unit}: ${state}"
     [[ "${state}" == "active" ]] || STATUS=1
 done
+
+# SSH fleet coverage: the desktop app's SSH connections bind every
+# single-use ticket to one agent, and the gateway refuses agents it
+# does not serve (profile_not_served). One gateway serving the whole
+# fleet is what keeps every profile reachable over SSH, so assert it
+# where a deploy can still fail: an unserved profile is a silent
+# regression for SSH clients. Read-only; never mints a ticket.
+echo "    gateway serves the fleet:"
+mapfile -t served_check < <(fleet_names)
+if "${SCRIPT_DIR}/scripts/gateway_fleet_check.sh" default ${served_check[@]+"${served_check[@]}"} | sed 's/^/      /'; then
+    :
+else
+    STATUS=1
+fi
 
 code=$(curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}' \
     http://127.0.0.1:9119/api/status 2>/dev/null) || true

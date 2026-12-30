@@ -295,8 +295,9 @@ it lands in a separate slot category and so costs none of the three.
 Hermes owns its own install directory and rewrites its config on every
 update, so the folder does not template that config — it holds the
 decisions that would otherwise be lost (the model routing, the MCP
-servers, the gateway's listeners and plugins, the credential sync, the
-health checks) and a `deploy.sh` that re-asserts them idempotently.
+servers, the gateway's listeners and plugins, the skills each agent
+needs, the credential sync, the health checks) and a `deploy.sh` that
+re-asserts them idempotently.
 
 The Lemonade API key lives in three places and all three have to agree.
 When they drifted, every model call returned `HTTP 401` and every
