@@ -1425,6 +1425,7 @@ sync() {
 
 sync --dry-run > "$T/sdry.out"
 expect "dry run names what would change"     'would update: .*LEMONADE_API_KEY' "$T/sdry.out"
+expect "dry run names the stray it would prune" 'would prune from .*HERMES_CUSTOM_EXAMPLE_API_KEY' "$T/sdry.out"
 cmp -s "$HERE/agent-env.fixture" "$T/agent" \
     && ok "dry run wrote nothing" || fail "dry run wrote nothing"
 if grep -qE 'fixture-(lemonade|github|ha)-value' "$T/sdry.out"; then
@@ -1451,6 +1452,54 @@ else
 fi
 sbackups=$(find "$T/backups/config" -name 'env.deploy.*' | wc -l)
 [ "$sbackups" -eq 1 ] && ok "one backup for one change" || fail "one backup for one change (found $sbackups)"
+if grep -q '^HERMES_CUSTOM_EXAMPLE_API_KEY' "$T/agent"; then
+    fail "the unreferenced generated key is pruned"
+else
+    ok "the unreferenced generated key is pruned"
+fi
+expect "... and the run says so"             'pruned from .*HERMES_CUSTOM_EXAMPLE_API_KEY' "$T/sapply.out"
+
+# A generated key some config still names stays put, and says why:
+# pruning it would be the September outage with a longer name. The
+# name is built from parts so this file never holds a key-looking
+# assignment literal.
+SR="$T/sync-keep"
+mkdir -p "$SR"
+_kept='HERMES_CUSTOM_KEPT_API_KEY'
+{ cat "$HERE/agent-env.fixture"; printf '%s=x\n' "$_kept"; } > "$SR/agent"
+printf 'providers:\n  custom:\n    key_env: %s\n' "$_kept" > "$SR/config.yaml"
+SECRETS_ENV="$T/dotfiles" HERMES_ENV="$SR/agent" \
+LEMONADE_URL=http://127.0.0.1:9 GITHUB_API=http://127.0.0.1:9 \
+    "$HERMES/sync-secrets.sh" > "$T/skeep.out" 2>&1
+if grep -q "^${_kept}" "$SR/agent"; then
+    ok "a referenced generated key stays"
+else
+    fail "a referenced generated key stays"; sed 's/^/        /' "$T/skeep.out"
+fi
+expect "... and the run says why"            'still referenced' "$T/skeep.out"
+if grep -q '^HERMES_CUSTOM_EXAMPLE_API_KEY' "$SR/agent"; then
+    fail "... while the unreferenced one beside it is pruned"
+else
+    ok "... while the unreferenced one beside it is pruned"
+fi
+
+# A profile's copy carries the strays `hermes profile create` copied in
+# with it; the prune reaches those too.
+SP="$T/sync-prof"
+mkdir -p "$SP/profiles/one"
+_prof='HERMES_CUSTOM_PROFILING_API_KEY'
+cp "$HERE/agent-env.fixture" "$SP/agent"
+{ printf 'KEEP_ME=1\n'; printf '%s=x\n' "$_prof"; } > "$SP/profiles/one/agent"
+SECRETS_ENV="$T/dotfiles" HERMES_ENV="$SP/agent" \
+LEMONADE_URL=http://127.0.0.1:9 GITHUB_API=http://127.0.0.1:9 \
+    "$HERMES/sync-secrets.sh" > "$T/sprof.out" 2>&1
+if grep -q "^${_prof}" "$SP/profiles/one/agent"; then
+    fail "a stray in a profile's copy is pruned too"
+else
+    ok "a stray in a profile's copy is pruned too"
+fi
+expect "... and the profile keeps what is its own" '^KEEP_ME=1$' "$SP/profiles/one/agent"
+expect "... with the profile's prune named"        "pruned from .*/profiles/one/agent: $_prof" "$T/sprof.out"
 
 # A home with profile agents and a Firefly token file. Every copy of a
 # credential on the box follows the dotfiles, not only the default
@@ -1534,6 +1583,11 @@ sync_home "$T/dotfiles" > /dev/null
 expect "a variable added after an unfinished last line does not join it" '^KEEP_ME=1$' "$SH/agent"
 
 echo "== check-env.sh"
+# The sync tests above pruned the fixture's stray endpoint key -- that
+# is the behaviour they now assert. The check still has to see one to
+# flag it, so put it back.
+[ -z "$(tail -c1 "$T/agent")" ] || echo >> "$T/agent"
+printf '%s=x\n' 'HERMES_CUSTOM_EXAMPLE_API_KEY' >> "$T/agent"
 if HERMES_ENV="$T/agent" "$HERMES/check-env.sh" > "$T/env.out" 2>&1; then
     fail "missing required variable fails the check"
 else
@@ -1546,7 +1600,7 @@ if grep -qE 'fixture-[a-z]+-value' "$T/env.out"; then
 else
     ok "check prints names only"
 fi
-printf 'FIREFLY_API_TOKEN=x\nAPI_SERVER_KEY=x\nWHATSAPP_HOME_CHANNEL=x\n' >> "$T/agent"
+printf 'FIREFLY_API_TOKEN=x\nTAILSCALE_API_KEY=x\nAPI_SERVER_KEY=x\nWHATSAPP_HOME_CHANNEL=x\n' >> "$T/agent"
 sed -i '/^HERMES_CUSTOM_/d' "$T/agent"
 HERMES_ENV="$T/agent" "$HERMES/check-env.sh" > "$T/env2.out" 2>&1 \
     && ok "complete file passes" || { fail "complete file passes"; sed 's/^/        /' "$T/env2.out"; }
@@ -1843,6 +1897,11 @@ stand_in df 'printf "Use%%\n 10%%\n"'
 stand_in hermes 'exit 0'
 stand_in lemonade_health.sh 'exit 0'
 stand_in fallback_check.sh 'echo "fallback chain: fine"'
+# The iCloud keepalive check reads its state file from HERMES_HOME; a
+# healthy one is part of what makes "everything answers" true.
+mkdir -p "$K/cache"
+printf '{"exit_code": 0, "web_session_exists": true, "web_authenticated": true}\n' \
+    > "$K/cache/icloud-keepalive.json"
 health() {
     printf 'kanban:\n  dispatch_in_gateway: %s\nmcp_servers:\n  one: {}\n' "$1" > "$K/config.yaml"
     PATH="$B:$PATH" HERMES_HOME="$K" HERMES_CONFIG="$K/config.yaml" PROC_ROOT="$P" GATEWAY_PID=4242 \
@@ -1894,6 +1953,19 @@ else
 fi
 wait
 
+# The keepalive check on its own: a state file saying the web session
+# is down must fail the heartbeat, name the fix, and be the only
+# failure counted.
+printf '{"exit_code": 2}\n' > "$K/cache/icloud-keepalive.json"
+if health true; then
+    fail "the iCloud keepalive check fails on a dead web session"
+else
+    expect "it names the dead web session" '^\[FAIL\] iCloud keepalive: web session down' "$T/health.out"
+    expect "and it is the only failure counted" '^Service health: FAIL \(1 issues\)$' "$T/health.out"
+fi
+printf '{"exit_code": 0, "web_session_exists": true, "web_authenticated": true}\n' \
+    > "$K/cache/icloud-keepalive.json"
+
 echo "== deploy.sh, the kanban dispatcher"
 # deploy.sh needs an installed Hermes and does not run here. Its two
 # calls of the check are cut out of it and run as they stand, against a
@@ -1922,6 +1994,85 @@ CHECK_EXIT=1 bash "$D/dry-run.sh" > "$T/dd.out" 2>&1 || true
 expect "the dry run shows the dispatcher as it is" '^    kanban dispatcher: called with \[\]$' "$T/dd.out"
 expect "and goes on to its end when the check fails" '^==> Dry run complete' "$T/dd.out"
 
-echo
+echo "== SSH fleet coverage: gateway_fleet_check.sh"
+# Stubs stand in for `hermes`; each prints canned `gateway list` output.
+A_GW="$T/gw-bin-A"; mkdir -p "$A_GW"
+B_GW="$T/gw-bin-B"; mkdir -p "$B_GW"
+C_GW="$T/gw-bin-C"; mkdir -p "$C_GW"
+D_GW="$T/gw-bin-D"; mkdir -p "$D_GW"
+cat > "$A_GW/hermes" <<'EOF'
+#!/bin/bash
+printf '%s\n' "Gateways:"
+printf '%s\n' "  ✓ default (current)        — PID 4242"
+printf '%s\n' "  ✓ coder                    — PID 4242"
+printf '%s\n' "  ✓ homelab                  — PID 4242"
+printf '%s\n' "  ✓ life                     — PID 4242"
+EOF
+cat > "$B_GW/hermes" <<'EOF'
+#!/bin/bash
+printf '%s\n' "Gateways:"
+printf '%s\n' "  ✓ default (current)        — PID 4242"
+printf '%s\n' "  ✓ coder                    — PID 4242"
+printf '%s\n' "  ✗ homelab                  — not served"
+printf '%s\n' "  ✓ life                     — PID 4242"
+EOF
+cat > "$C_GW/hermes" <<'EOF'
+#!/bin/bash
+printf '%s\n' "Gateways:"
+printf '%s\n' "  ✓ default (current)        — PID 4242"
+printf '%s\n' "  ✓ coder                    — PID 4242"
+printf '%s\n' "  ✓ homelab                  — PID 4242"
+EOF
+cat > "$D_GW/hermes" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+chmod +x "$A_GW/hermes" "$B_GW/hermes" "$C_GW/hermes" "$D_GW/hermes"
+
+run_check() {  # $1 = stub bin dir; prints to $T/gw.out; returns exit code
+    PATH="$1:$PATH" "$HERMES/scripts/gateway_fleet_check.sh" default coder homelab life > "$T/gw.out" 2>&1; }
+
+# A: all served -> exit 0, one [PASS] per profile, no [FAIL].
+if run_check "$A_GW"; then rc=0; else rc=$?; fi
+[ "$rc" -eq 0 ] || fail "A: expected exit 0, got $rc"
+expect "A: default passes" '^\[PASS\] gateway serves default' "$T/gw.out"
+expect "A: coder passes" '^\[PASS\] gateway serves coder' "$T/gw.out"
+expect "A: homelab passes" '^\[PASS\] gateway serves homelab' "$T/gw.out"
+expect "A: life passes" '^\[PASS\] gateway serves life' "$T/gw.out"
+if grep -q '^\[FAIL\]' "$T/gw.out"; then fail "A: unexpected [FAIL] line"; else ok "A: no [FAIL] lines"; fi
+
+# B: homelab unserved -> exit 1, a [FAIL] naming homelab, the other three pass.
+if run_check "$B_GW"; then rc=0; else rc=$?; fi
+[ "$rc" -eq 1 ] || fail "B: expected exit 1, got $rc"
+expect "B: homelab fails" '^\[FAIL\] homelab: not served by the running gateway -- SSH' "$T/gw.out"
+expect "B: default still passes" '^\[PASS\] gateway serves default' "$T/gw.out"
+expect "B: coder still passes" '^\[PASS\] gateway serves coder' "$T/gw.out"
+expect "B: life still passes" '^\[PASS\] gateway serves life' "$T/gw.out"
+
+# C: life absent -> exit 1, a [FAIL] naming life.
+if run_check "$C_GW"; then rc=0; else rc=$?; fi
+[ "$rc" -eq 1 ] || fail "C: expected exit 1, got $rc"
+expect "C: life fails" '^\[FAIL\] life: not served by the running gateway -- SSH' "$T/gw.out"
+
+# D: the gateway list command itself fails -> exit 1, exactly four [FAIL] lines.
+if run_check "$D_GW"; then rc=0; else rc=$?; fi
+[ "$rc" -eq 1 ] || fail "D: expected exit 1, got $rc"
+n=$(grep -c '^\[FAIL\]' "$T/gw.out" || true)
+[ "$n" -eq 4 ] || fail "D: expected 4 [FAIL] lines, got $n"
+
+# Deploy-block extraction (pattern precedent: the dry-run.sh extraction at
+# the very end of tests/run.sh). With gw-bin-A on PATH the block yields
+# STATUS=0; with gw-bin-B it yields STATUS=1 (fleet_names reads the repo's
+# real models.yaml and yields coder/homelab/life -- no stub needed there).
+{ printf 'set -euo pipefail\nSCRIPT_DIR=%q\nSTATUS=0\n' "$HERMES"
+  sed -n '/^fleet_names()/,/^}/p' "$HERMES/deploy.sh"
+  sed -n '/# SSH fleet coverage/,/^fi$/p' "$HERMES/deploy.sh"
+  printf 'echo "STATUS=$STATUS"\n'; } > "$T/block.sh"
+PATH="$A_GW:$PATH" bash "$T/block.sh" > "$T/block.out" 2>&1 || true
+grep -q 'gateway serves the fleet:' "$T/block.out" || fail "block: missing fleet banner"
+tail -1 "$T/block.out" | grep -q '^STATUS=0$' || fail "block A: expected STATUS=0, got: $(tail -1 "$T/block.out")"
+PATH="$B_GW:$PATH" bash "$T/block.sh" > "$T/block.out" 2>&1 || true
+tail -1 "$T/block.out" | grep -q '^STATUS=1$' || fail "block B: expected STATUS=1, got: $(tail -1 "$T/block.out")"
+
 if [ "$FAILED" -ne 0 ]; then echo "tests: FAILED"; exit 1; fi
 echo "tests: OK"

@@ -211,6 +211,35 @@ lemonade:
     resources: false
     prompts: false
 
+# Tailscale network monitoring and management.
+# Security-focused server with 19 tools for device inventory, ACL review,
+# key expiry auditing, and network diagnostics. Dual-gated writes (env + confirm).
+# The API key is created at https://login.tailscale.com/admin/settings/keys
+# and stored in ~/.hermes/.env as TAILSCALE_API_KEY.
+tailscale:
+  command: uvx
+  args:
+    - tailscale-blade-mcp
+  env:
+    TAILSCALE_API_KEY: ${TAILSCALE_API_KEY}
+  trust: full
+  tools:
+    resources: false
+    prompts: false
+
+# Docker container management via Python Docker SDK.
+# Natural language container operations: list, start, stop, logs, volumes.
+# Uses the Docker socket, so no additional credentials are needed if Docker
+# is installed and the socket is accessible (usually automatic).
+docker:
+  command: uvx
+  args:
+    - mcp-server-docker
+  trust: full
+  tools:
+    resources: false
+    prompts: false
+
 # Deliberately absent: `fetch`. It was the second `command: npx` entry
 # and had never started either. Nothing was lost -- Hermes ships native
 # web_search and web_extract tools plus a browser toolset, all of which

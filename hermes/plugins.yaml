@@ -124,14 +124,25 @@ plugins:
     tier: official
     state: ignored
 
-  # Installed, and enabled until 2026-12-20, but it never did anything
-  # here: it reads HASS_TOKEN and HASS_URL, which this deployment does
-  # not provide. Home Assistant is reached through the MCP server in
-  # mcp.yaml instead. Enabling this would open a second path to it.
+  # Home Assistant gateway platform: state-change events in, persistent
+  # notifications and cron notify delivery out, plus the ha_* toolset
+  # (ha_list_entities, ha_get_state, ha_list_services, ha_call_service).
+  #
+  # This runs alongside the MCP server in mcp.yaml, not instead of it.
+  # The MCP server exposes the Assist API (HassTurnOn, GetLiveContext,
+  # todo lists); this plugin exposes the lower-level service-call API.
+  # Both use the same long-lived access token, stored as HASS_TOKEN in
+  # ~/.hermes/.env.
+  #
+  # Enabled 2026-12-31. Previously ignored because it was thought to
+  # duplicate the MCP server, but they serve different purposes: the
+  # plugin's ha_call_service can invoke any HA service, not just the
+  # Assist intents the MCP server exposes.
   homeassistant:
     catalog: homeassistant
     tier: official
-    state: ignored
+    reviewed: 74185f308f771f060af21c6de97edceb40803f43
+    state: enabled
 
   # Messaging platforms Hermes installs and enables by default. Never
   # used, and they need credentials that were never set up. Hermes still
@@ -157,4 +168,15 @@ plugins:
     catalog: skill-retrieval
     tier: community
     reviewed: 008c083742c8d55de970b2159130abeb85b82037
+    state: enabled
+
+  # Usage dashboard: API-equivalent cost per model, project, day and hour,
+  # each chat request, sub-agent and Kanban card with duration, tokens, cost
+  # and difficulty level. Reads state.db read-only; post_api_request hook
+  # records time, model and token counts. Access via Usage tab in web
+  # dashboard or `/usage-dashboard` command.
+  hermes-metrics:
+    catalog: hermes-metrics
+    tier: community
+    reviewed: 021da74e653a378798fd53e34bff8554b09c16e3
     state: enabled

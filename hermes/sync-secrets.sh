@@ -43,6 +43,8 @@ SECRETS="${SECRETS_ENV:-$HOME/.secrets.env}"
 HERMES_ENV="${HERMES_ENV:-$HOME/.hermes/.env}"
 LEMONADE_URL="${LEMONADE_URL:-https://snoc-strix.fold-leaffish.ts.net:13305}"
 GITHUB_API="${GITHUB_API:-https://api.github.com}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+hermes_home=$(dirname "$HERMES_ENV")
 
 DRY_RUN=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
@@ -80,19 +82,6 @@ if code=$(curl -sS -m 15 --noproxy '*' -o /dev/null -w '%{http_code}' \
   esac
 else
   echo "warning: could not reach $LEMONADE_URL -- syncing without verification" >&2
-fi
-
-# `hermes model` and the dashboard's endpoint form each mint their own
-# variable for a custom endpoint's key (HERMES_CUSTOM_<host>_<hash>_API_KEY,
-# HERMES_PROVIDER_<name>_<hash>_API_KEY) and point config.yaml at it. That
-# is a copy of the Lemonade key this script does not rotate. models.yaml
-# names LEMONADE_API_KEY and apply-model-config.py re-asserts it, so such
-# a variable is unreferenced after a deploy -- but say so, because one that
-# is still referenced is the September outage with a longer name.
-if grep -qE '^HERMES_(CUSTOM|PROVIDER)_[A-Z0-9_]+_API_KEY=' "$HERMES_ENV"; then
-  echo "note: $HERMES_ENV holds a Hermes-generated endpoint key variable:"
-  grep -oE '^HERMES_(CUSTOM|PROVIDER)_[A-Z0-9_]+_API_KEY' "$HERMES_ENV" | sed 's/^/        /'
-  echo "      it is not rotated here. Run apply-model-config.py so nothing reads it."
 fi
 
 # The github MCP server reads this via a ${GITHUB_PERSONAL_ACCESS_TOKEN}
@@ -167,6 +156,52 @@ project_optional() {
   echo "dotfiles $name: ${#value} chars, sha256:$(fingerprint "$value")"
 }
 
+# Whether a name is still read by a config: the live main and profile
+# configs, or any overlay in this repo (the source of truth the next
+# apply re-asserts). Whole-word match, so one name that is a prefix of
+# another does not vouch for it.
+referenced() {  # referenced <name>
+  local name="$1" f
+  for f in "$hermes_home"/config.yaml "$hermes_home"/profiles/*/config.yaml \
+          "$HERE"/*.yaml "$HERE"/profiles/*/overlay.yaml; do
+    if [ -f "$f" ] && grep -qw -- "$name" "$f"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# `hermes model` and the dashboard's endpoint form each mint their own
+# variable for a custom endpoint's key (HERMES_CUSTOM_<host>_<hash>_API_KEY,
+# HERMES_PROVIDER_<name>_<hash>_API_KEY) and point config.yaml at it. That
+# is a copy of the Lemonade key this script does not rotate; models.yaml
+# names LEMONADE_API_KEY and apply-model-config.py re-asserts it, so an
+# unreferenced one is pruned from every env file this script touches --
+# the main one and the profiles' copies alike. A referenced one stays,
+# and says so: that is the September outage with a longer name, and
+# pruning it is what would cause it.
+prune_strays() {  # prune_strays <file>: echoes the names it pruned
+  local file="$1" name out=() strays
+  strays=$(grep -oE '^HERMES_(CUSTOM|PROVIDER)_[A-Z0-9_]+_API_KEY' "$file" | sort -u || true)
+  [ -n "$strays" ] || return 0
+  while IFS= read -r name; do
+    if referenced "$name"; then
+      echo "warning: $name is still referenced by a config -- leaving it in place" >&2
+      continue
+    fi
+    # Removed with awk, as put_var writes: the name is a literal, never
+    # a pattern, and the "=" anchor keeps a shorter name from taking a
+    # longer one's line with it.
+    awk -v n="$name" 'index($0, n "=") != 1' "$file" > "$WORK.new"
+    cat "$WORK.new" > "$file"
+    out+=("$name")
+  done <<<"$strays"
+  if [ ${#out[@]} -gt 0 ]; then
+    printf '%s ' "${out[@]}"
+  fi
+  return 0
+}
+
 # A proxy exemption for the tailnet. snoc-beelink has no proxy, so this
 # is inert here; it stays because it costs nothing and a machine that
 # does have one answers tailnet requests with a tinyproxy 500.
@@ -200,12 +235,13 @@ differs() {
   ' "$1" "$2"
 }
 
-# Every file this run would change: the live path, its edited copy and
-# the names that differ.
-TARGETS=() COPIES=() NAMES=()
+# Every file this run would change: the live path, its edited copy, the
+# names that differ and the names pruned from it.
+TARGETS=() COPIES=() NAMES=() DROPPED=()
+dropped=$(prune_strays "$WORK")
 changed=$(differs "$HERMES_ENV" "$WORK")
-if [ -n "$changed" ]; then
-  TARGETS+=("$HERMES_ENV"); COPIES+=("$WORK"); NAMES+=("$changed")
+if [ -n "$changed" ] || [ -n "$dropped" ]; then
+  TARGETS+=("$HERMES_ENV"); COPIES+=("$WORK"); NAMES+=("$changed"); DROPPED+=("$dropped")
 else
   echo "$HERMES_ENV already matches -- nothing to do"
 fi
@@ -227,9 +263,10 @@ for profile_env in "$HOME_DIR"/profiles/*/"$(basename "$HERMES_ENV")"; do
       put_var "$copy" "$name" "${OWNED_VALUE[$name]}"
     fi
   done
+  dropped=$(prune_strays "$copy")
   changed=$(differs "$profile_env" "$copy")
-  if [ -n "$changed" ]; then
-    TARGETS+=("$profile_env"); COPIES+=("$copy"); NAMES+=("$changed")
+  if [ -n "$changed" ] || [ -n "$dropped" ]; then
+    TARGETS+=("$profile_env"); COPIES+=("$copy"); NAMES+=("$changed"); DROPPED+=("$dropped")
   else
     echo "$profile_env already matches -- nothing to do"
   fi
@@ -255,10 +292,15 @@ fi
 
 if [ "$DRY_RUN" = 1 ]; then
   for i in "${!TARGETS[@]}"; do
-    if [ "${TARGETS[$i]}" = "$HERMES_ENV" ]; then
-      echo "--dry-run: would update: ${NAMES[$i]}"
-    else
-      echo "--dry-run: would update in ${TARGETS[$i]}: ${NAMES[$i]}"
+    if [ -n "${NAMES[$i]}" ]; then
+      if [ "${TARGETS[$i]}" = "$HERMES_ENV" ]; then
+        echo "--dry-run: would update: ${NAMES[$i]}"
+      else
+        echo "--dry-run: would update in ${TARGETS[$i]}: ${NAMES[$i]}"
+      fi
+    fi
+    if [ -n "${DROPPED[$i]}" ]; then
+      echo "--dry-run: would prune from ${TARGETS[$i]}: ${DROPPED[$i]}"
     fi
   done
   [ "$TOKEN_STALE" = 0 ] || echo "--dry-run: would update: $TOKEN_FILE"
@@ -281,7 +323,12 @@ write_env() {  # write_env <live file> <edited copy>
 
 for i in "${!TARGETS[@]}"; do
   write_env "${TARGETS[$i]}" "${COPIES[$i]}"
-  echo "updated in ${TARGETS[$i]}: ${NAMES[$i]}"
+  if [ -n "${NAMES[$i]}" ]; then
+    echo "updated in ${TARGETS[$i]}: ${NAMES[$i]}"
+  fi
+  if [ -n "${DROPPED[$i]}" ]; then
+    echo "pruned from ${TARGETS[$i]}: ${DROPPED[$i]}"
+  fi
 done
 if [ "$TOKEN_STALE" = 1 ]; then
   # No backup: the dotfiles hold this value, and the one it replaces is
@@ -290,4 +337,12 @@ if [ "$TOKEN_STALE" = 1 ]; then
   chmod 600 "$TOKEN_FILE"
   echo "updated: $TOKEN_FILE"
 fi
-echo "restart to pick it up: systemctl --user restart hermes-gateway"
+NEEDS_RESTART=0
+for i in "${!TARGETS[@]}"; do
+  if [ -n "${NAMES[$i]}" ]; then NEEDS_RESTART=1; fi
+done
+# A prune alone needs no restart: nothing read the variable, and the
+# running agent keeps a copy of one it never uses until the next start.
+if [ "$NEEDS_RESTART" = 1 ] || [ "$TOKEN_STALE" = 1 ]; then
+  echo "restart to pick it up: systemctl --user restart hermes-gateway"
+fi

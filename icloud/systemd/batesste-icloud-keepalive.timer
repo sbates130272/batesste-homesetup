@@ -1,0 +1,14 @@
+# Fires the keepalive 5 minutes after boot and every 6 hours
+# (00/06/12/18). The pyicloud session lasts ~2 months; a 6-hour probe
+# cadence keeps cookies warm and bounds the time an expiry goes
+# unnoticed to one interval. Installed by icloud/deploy.sh.
+[Unit]
+Description=Timer for the iCloud auth keepalive
+
+[Timer]
+OnBootSec=5min
+OnCalendar=0/6:00:00
+Unit=batesste-icloud-keepalive.service
+
+[Install]
+WantedBy=timers.target

@@ -155,6 +155,51 @@ print(" ".join((yaml.safe_load(open(sys.argv[1])) or {}).get("mcp_servers") or {
   done
 }
 
+# The iCloud keepalive timer (icloud/deploy.sh) probes both auth layers
+# every 6 h and records the result in the state file. What matters here
+# is that the mechanism itself lives: an enabled timer, a state file
+# that is not stale, and a last run that was healthy. A non-zero
+# exit_code means a layer is down and only Stephen can fix it (web
+# session: interactive `icloudctl.py auth`; CalDAV: regenerate the app
+# password). The state file carries the Apple ID email, so never cat
+# it into the log -- report the exit code and the file path only.
+check_icloud_keepalive() {
+  local timer=batesste-icloud-keepalive.timer
+  local state="${HERMES_HOME:-$HOME/.hermes}/cache/icloud-keepalive.json"
+  local uptime_s age_h exit_code
+
+  if ! systemctl --user is-enabled --quiet "$timer" 2>/dev/null; then
+    fail "iCloud keepalive timer $timer not enabled (run icloud/deploy.sh)"
+    return
+  fi
+  if [ ! -f "$state" ]; then
+    fail "iCloud keepalive: no state file $state (timer enabled but never ran)"
+    return
+  fi
+
+  uptime_s=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+  age_h=$(( ( $(date +%s) - $(stat -c %Y "$state") ) / 3600 ))
+  exit_code=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exit_code","?"))' \
+    "$state" 2>/dev/null || echo "?")
+
+  if [ "$exit_code" = "?" ]; then
+    fail "iCloud keepalive: state file unreadable: $state"
+  elif [ "$exit_code" = "0" ]; then
+    echo "[PASS] iCloud keepalive: both auth layers healthy (state ${age_h}h old)"
+  elif [ "$age_h" -gt 13 ] && [ "$uptime_s" -gt 900 ]; then
+    # Up more than 15 min with state older than two missed intervals:
+    # the boot+5min trigger should have refreshed it. (A just-booted
+    # box legitimately has stale state until the first trigger.)
+    fail "iCloud keepalive: state is ${age_h}h old though the box is up (timer stuck? journalctl --user -u $timer)"
+  else
+    case "$exit_code" in
+      2) fail "iCloud keepalive: web session down -- run icloudctl.py auth (interactive; details: $state)" ;;
+      3) fail "iCloud keepalive: CalDAV down -- regenerate the app password at appleid.apple.com (details: $state)" ;;
+      *) fail "iCloud keepalive: degraded (exit $exit_code; details: $state)" ;;
+    esac
+  fi
+}
+
 check_firefly
 
 check_systemd "grafana-server"
@@ -168,6 +213,7 @@ check_kanban_dispatcher
 check_disk
 check_lemonade
 check_fallback
+check_icloud_keepalive
 check_mcp
 
 if [ "$FAILURES" -gt 0 ]; then

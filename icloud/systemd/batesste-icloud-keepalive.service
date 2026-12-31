@@ -1,0 +1,21 @@
+# iCloud auth keepalive: probes both auth layers (pyicloud web session
+# + CalDAV app password). The web-session probe makes a real read-only
+# request, so pyicloud re-saves refreshed cookies -- that is the
+# cookie/trust keep-alive -- and re-asserts browser trust on an
+# authenticated-but-untrusted session. Result (exit_code, checked_at)
+# lands in ~/.hermes/cache/icloud-keepalive.json for the heartbeat
+# health check; exit codes: 0 healthy, 2 web session down, 3 CalDAV
+# down, 4 both. The session itself can only be (re-)created
+# interactively by Stephen (`icloudctl.py auth`); this unit keeps it
+# warm and notices when it dies. Installed by icloud/deploy.sh -- this
+# repo is the source of truth.
+[Unit]
+Description=iCloud auth keepalive (probe + cookie refresh, both layers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.hermes/venvs/icloud/bin/python %h/.hermes/skills/custom/apple-icloud/scripts/icloudctl.py keepalive
+StandardOutput=journal
+StandardError=journal

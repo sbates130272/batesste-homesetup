@@ -894,12 +894,16 @@ from the model card's 83 GB to 96 GiB (`loom.args:
 OS and the other backends. Also by hand; the ansible role does not
 manage `loom.args`.
 
-**There is no context cap.** `models.yaml` briefly carried
-`context_length: 131072` for the main model, sized for the old ceiling;
-it was removed once the ceiling moved. Lemonade reports each model's
-window and Hermes reads it. A cap can be put back per model under
-`providers.snoc-strix.models.<model>.context_length`, which outranks the
-endpoint probe and the cache; `models.yaml` shows where.
+**Loom has a context cap of 131072; the 4B does not.** Lemonade reports
+each model's window and Hermes reads it, and loom reports 1,048,576. The
+cap is `providers.snoc-strix.models.<model>.context_length`, which
+outranks the endpoint probe and the cache. It was raised and removed
+with the ceiling, then hand-set to 262144 on 2026-12-23, and set to
+131072 here on 2026-12-30: at 262144 three sessions sat at 180k to 215k
+tokens, compacting every few minutes beside the main call, and loom-serve
+stopped answering. 131072 makes Hermes compress at 98k and equals the
+4B's window, so a fallback from loom to the 4B does not start with a
+compression. `models.yaml` has the reasoning.
 
 **What is left is loom's own budget, and two bugs.** See
 [Known gaps](#known-gaps).
@@ -954,8 +958,9 @@ take 1.4 s against 11 s by default. `low` still thinks, and `medium` and
 `models.yaml` sets `auxiliary.<task>.extra_body.reasoning_effort: none`
 on the tasks that are lookups or formatting (titles, approvals,
 MCP, TTS tags, profile describer) and leaves it on for the ones that are
-judgement (compression, triage, kanban decomposition, vision, curator,
-monitor).
+judgement (triage, kanban decomposition, vision, curator, monitor).
+Compression has it too, since 2026-12-30: a 25k to 45k token summary took
+200 to 725 s on loom with thinking on.
 
 Delegation runs `max_concurrent_children: 3`: two simultaneous requests
 to strix took 1.43 s against 0.79 s for one, so a wider fan-out mostly
@@ -1293,7 +1298,8 @@ update the phone before the host next time.
   is a cliff, not a throttle, and it is now 18 GiB further away. Each
   case was run once, on 2026-12-07. Uncapped, Hermes compresses at about
   524k tokens; several very long sessions at once is the shape that
-  could still reach it, and a per-model `context_length` is the lever.
+  could still reach it, and a per-model `context_length` is the lever,
+  now set to 131072 for loom (see above).
 - **Lemonade cannot reload loom after a crash.** The automatic reload
   that follows a watchdog reset failed twelve times running with
   `Unexpected positional argument '83000000000'`, as if the reload path
@@ -1535,6 +1541,18 @@ hermes -p coder chat -q 'Reply: OK'   # quick model check
 
 ### Model Constraints
 
+- `agent.reasoning_overrides` turns thinking off for `qwen3.5-4b-FLM`
+  only, in every profile. Hermes asks for reasoning by default and the
+  4B thinks when asked: with it on, a 500-token cap went entirely to
+  reasoning with no answer. `models.yaml` has the measurement.
+- `agent.reasoning_effort: none` turns thinking off for the main agent
+  and, through the shared `agent:` block, every profile. loom reuses a
+  finished row only when the next prompt starts with the tokens it
+  consumed, and thinking tokens are dropped from history, so a thinking
+  turn forfeits the cache: 29 s median against 2.4 s at 98% cached over
+  3 sessions of 40k tokens. Deliberate reasoning goes to the `think`
+  delegation route (the strix 35B, `reasoning_effort: high`),
+  and `delegation.reasoning_effort: high` makes other children think.
 - `minimum_context_length: 32768` is pushed into every profile from the
   shared `agent:` block, so a profile can never settle below the floor the
   cross-host fallback needs.
