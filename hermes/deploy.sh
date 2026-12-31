@@ -380,15 +380,6 @@ else
     "${SCRIPT_DIR}/scripts/register_machines.sh" | sed 's/^/    /'
 fi
 
-# Wire argcomplete into hermes for shell completion. Idempotent: safe to run
-# multiple times. Requires activate-global-python-argcomplete in the shell.
-echo "==> Setting up argcomplete for hermes..."
-if $DRY_RUN; then
-    echo "[dry-run] ${SCRIPT_DIR}/scripts/setup_argcomplete.sh"
-else
-    "${SCRIPT_DIR}/scripts/setup_argcomplete.sh" | sed 's/^/    /'
-fi
-
 if $DRY_RUN; then
     # As things stand now, before anything a real deploy would change: a
     # name missing from plugins.enabled, or a missing plugin this repo
