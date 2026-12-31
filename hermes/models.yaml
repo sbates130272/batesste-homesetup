@@ -66,26 +66,27 @@ providers:
     # Only the models this deployment routes to. Hermes adds the rest of
     # what the server lists when it discovers them; that is its business.
     #
-    # No context_length on any of them, deliberately. Lemonade reports
-    # each model's window on /v1/models and Hermes reads it from there,
-    # so a number here is a second copy to keep in sync. Loom in
-    # particular needs no context setting: it serves the full 1,048,576
-    # given the memory, and since 2026-12-07 strix has it (GTT raised
-    # from 61 to 120 GiB; a single 461k-token prompt ran at 73 GiB).
+    # No context_length on the 4B, deliberately: Lemonade reports its
+    # window on /v1/models and Hermes reads it from there, so a number
+    # here is a second copy to keep in sync.
     #
-    # A cap can be put back per model, and this is where it goes:
-    #
-    #     Qwen4-35B-A3B-UD-Q4_K_XL-Loom:
-    #       context_length: 262144
-    #
-    # It outranks both the endpoint probe and context_length_cache.yaml.
-    # What it changes in practice is when Hermes compresses: 75% of the
-    # window below 512K, 50% at or above it. Uncapped, that is about
-    # 524k tokens. Loom's own --memory_bytes budget on strix is the
-    # limit that remains -- see README.md.
+    # Loom is capped, and 131072 is why (2026-12-30). Loom serves
+    # 1,048,576, and uncapped Hermes compresses at about 524k tokens. At
+    # the 262144 this was first hand-set to, three sessions were
+    # running at 180k to 215k tokens at once, compacting every few
+    # minutes, with a summary of the same model queued beside the main
+    # call. That is roughly 600k tokens of KV against a 64 GB
+    # --memory_bytes budget, and it ended in cache hits falling from 99%
+    # to 9% and a loom-serve that stopped answering with nothing logged.
+    # A cap is a per-model key and outranks both the endpoint probe and
+    # context_length_cache.yaml. 131072 also equals the 4B's window, so
+    # a session that falls back from loom to the 4B arrives at 98k
+    # (75% of the window, Hermes' compression point) and fits, instead
+    # of being compressed on the way in.
     models:
       Qwen4-35B-A3B-UD-Q4_K_XL-Loom:
         supports_vision: true
+        context_length: 131072
       # The fallback 4B: flm recipe -- a third backend, sharing nothing
       # with loom or llama.cpp -- vision + tool-calling, 131072 of context.
       qwen3.5-4b-FLM:
@@ -230,6 +231,9 @@ delegation:
     # strix entirely.
     - provider: amd-laptop
       model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
+  # Delegated children default to thinking on. Their contexts are short and
+  # fresh, so the cache loom loses to reasoning tokens costs them little.
+  reasoning_effort: high
   child_timeout_seconds: 600
   max_concurrent_children: 3
   max_spawn_depth: 2
@@ -244,6 +248,15 @@ delegation:
           description: Cheap and quick, and free beside the main model -- it runs on strix's NPU, not its GPU. Lookups, summaries, simple edits, file scans; anything that can run in parallel with a main-model turn.
           provider: snoc-strix
           model: qwen3.5-4b-FLM
+        - name: think
+          description: Slow and careful -- hard debugging, design, planning and multi-step reasoning. Runs the strix 35B with thinking on. Give it a self-contained task; it does not see the main conversation. Falls back to the laptop's copy of the same model.
+          provider: snoc-strix
+          model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
+          reasoning_effort: high
+          fallback_providers:
+            - provider: amd-laptop
+              model: Qwen4-35B-A3B-UD-Q4_K_XL-Loom
+              reasoning_effort: high
         - name: code
           description: Fast code iteration on the gaming PC -- boilerplate, CI fixes, small refactors. Falls back to the strix 4B when that host is powered off, which it often is.
           provider: snoc-gaming
@@ -305,14 +318,20 @@ auxiliary:
   # Lemonade 2026.52 honours reasoning_effort natively, independent of
   # the chat template, on both loom and FLM (measured 2026-12-23: 0.29 s
   # vs 2.59 s on Qwen4, 1.4 s vs 11 s on qwen3.5-4b-FLM). Applied only to the tasks
-  # that are lookups or formatting; the ones that exercise judgement
-  # keep thinking.
+  # that are lookups or formatting, and compression (below); the other
+  # ones that exercise judgement keep thinking.
   vision: {<<: *aux, timeout: 120, download_timeout: 30}
-  compression: {<<: *aux, timeout: 120}
   approval:
     <<: *aux
     timeout: 30
     extra_body: &nothink {reasoning_effort: none}
+  # Compression is the one judgement-shaped task that runs without
+  # thinking, on purpose. It is a summary of 25k to 45k tokens of
+  # transcript and ran 200 to 725 s on loom (2026-12-30 telemetry) with
+  # a request in flight beside it that the main agent was also waiting
+  # on; thinking before a summary is what made it that slow. It sits
+  # below approval only because the anchor is defined there.
+  compression: {<<: *aux, timeout: 120, extra_body: *nothink}
   mcp: {<<: *aux, timeout: 30, extra_body: *nothink}
   title_generation: {<<: *aux, timeout: 30, extra_body: *nothink}
   tts_audio_tags: {<<: *aux, timeout: 30, extra_body: *nothink}
@@ -352,6 +371,26 @@ agent:
   # silently stops existing -- a failure that only shows up on the day
   # strix is down.
   minimum_context_length: 32768
+  # The 4B FLM does not think unless asked, and Hermes asks: it sends
+  # reasoning {enabled: true, effort: medium} by default. Measured on
+  # strix 2026-12-30 with a three-box logic puzzle capped at 500 tokens:
+  # that body made the 4B spend all 500 on reasoning and answer nothing
+  # (25.6 s); {enabled: false, effort: none} answered in 170 tokens
+  # (9.2 s). Every homelab and life call in the logs opens with reasoning
+  # (270 of 270), at 7 tok/s on the NPU and a mean 97 to 154 s a call, and
+  # one ran the 4096-token cap for 644 s (finish=length). Keyed by model,
+  # so it covers homelab and life, the fallback and the `fast` route
+  # wherever the 4B is the model, and leaves loom thinking.
+  reasoning_overrides:
+    qwen3.5-4b-FLM: "none"
+  # The main agent does not think. loom reuses a finished row's KV only
+  # when the next prompt starts with the exact tokens that row consumed,
+  # and a thinking turn consumes reasoning tokens the next prompt drops.
+  # Measured on strix 2026-12-30, 3 sessions of 40k tokens: thinking on,
+  # median turn 29 s with most turns uncached; thinking off, 2.4 s at 98%
+  # cached. Hard problems go to the `think` delegation route instead,
+  # where a short fresh context makes the lost cache irrelevant.
+  reasoning_effort: none
 
 # Profiles are separate agents with their own config.yaml under
 # ~/.hermes/profiles/<name>/, and they inherit nothing from the above --
