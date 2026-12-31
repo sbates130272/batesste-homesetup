@@ -516,3 +516,10 @@ CPLContainerRelation
 CPLMaster
 indexable
 pNN
+appleid
+ICS
+linux
+ZDISPLAYNAME
+CloudKit
+ZVERIFIEDTYPE
+photosws
