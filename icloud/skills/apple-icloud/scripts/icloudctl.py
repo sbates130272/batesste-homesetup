@@ -845,6 +845,100 @@ def cmd_person_photos_local(args) -> None:
         print(f"{row['asset_id']:<12} {row['filename']:<50} {row['date_created']:<20}")
 
 
+def cmd_people_query(args) -> None:
+    """Query photos with boolean logic on people (AND, OR, NOT).
+    
+    Expression syntax:
+      - Comma (,) = OR
+      - Ampersand (&) = AND
+      - Exclamation (!) = NOT
+    
+    Examples:
+      '395187,31211'           -> Angela OR Adrian
+      '395187&31211'           -> Angela AND Adrian
+      '395187,!31211'          -> Angela AND NOT Adrian
+      '395187,31211&!90'       -> (Angela OR Adrian) AND NOT Stephen
+    """
+    import subprocess
+    
+    host = "batesste@snoc-shannon"
+    db_path = "~/Pictures/Photos\\ Library.photoslibrary/database/Photos.sqlite"
+    
+    expr = args.expression
+    
+    # Parse: first split on & (AND has higher precedence), then on , (OR)
+    # Actually, let's parse left-to-right with & binding tighter than ,
+    # Split on , first (OR), then within each OR clause, split on & (AND)
+    or_clauses = []
+    for or_part in expr.split(','):
+        or_part = or_part.strip()
+        # Split on & for AND within this OR clause
+        and_terms = []
+        for and_part in or_part.split('&'):
+            and_part = and_part.strip()
+            if and_part.startswith('!'):
+                # NOT condition
+                person_id = and_part[1:]
+                and_terms.append(f"a.Z_PK NOT IN (SELECT ZASSETFORFACE FROM ZDETECTEDFACE WHERE ZPERSONFORFACE = {person_id})")
+            else:
+                # Positive condition
+                person_id = and_part
+                and_terms.append(f"a.Z_PK IN (SELECT ZASSETFORFACE FROM ZDETECTEDFACE WHERE ZPERSONFORFACE = {person_id})")
+        # Join AND terms within this OR clause
+        or_clauses.append("(" + " AND ".join(and_terms) + ")")
+    
+    # Join OR clauses
+    where_clause = " OR ".join(or_clauses)
+    
+    query = f"""
+    SELECT 
+        a.Z_PK as asset_id,
+        a.ZFILENAME,
+        a.ZDATECREATED,
+        a.ZDIRECTORY,
+        a.ZUUID
+    FROM ZASSET a
+    WHERE {where_clause}
+      AND a.ZTRASHEDSTATE = 0
+      AND a.ZHIDDEN = 0
+    LIMIT {args.limit}
+    """
+    
+    cmd = f"ssh {host} 'sqlite3 {db_path} \"{query}\"'"
+    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    
+    if result.returncode != 0:
+        die(f"Query failed: {result.stderr}")
+    
+    rows = []
+    for line in result.stdout.strip().split('\n'):
+        if not line:
+            continue
+        parts = line.split('|')
+        if len(parts) >= 5:
+            rows.append({
+                'asset_id': int(parts[0]),
+                'filename': parts[1],
+                'date_created': float(parts[2]) if parts[2] else 0,
+                'directory': parts[3],
+                'uuid': parts[4],
+            })
+    
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    
+    if not rows:
+        print(f"No photos found matching expression: {expr}")
+        return
+    
+    print(f"Photos matching '{expr}' (showing {len(rows)}):\n")
+    print(f"{'Asset ID':<12} {'Filename':<50} {'Date':<20}")
+    print("-" * 85)
+    for row in rows:
+        print(f"{row['asset_id']:<12} {row['filename']:<50} {row['date_created']:<20}")
+
+
 def cmd_people_stats(args) -> None:
     """Show statistics from snoc-shannon Photos library."""
     import subprocess
@@ -1076,6 +1170,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-n", "--limit", type=int, default=50)
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("people-query", help="query photos with boolean logic on people (AND, OR, NOT)")
+    sp.add_argument("expression", help="boolean expression: '123,456' for OR, '123&456' for AND, '!123' for NOT")
+    sp.add_argument("-n", "--limit", type=int, default=50)
+    sp.add_argument("--json", action="store_true")
+
     sp = sub.add_parser("people-stats", help="show statistics from snoc-shannon Photos library")
     sp.add_argument("--json", action="store_true")
     # END: snoc-shannon local database commands
@@ -1109,6 +1208,7 @@ COMMANDS = {
     # BEGIN: snoc-shannon local database commands
     "people-local": cmd_people_local,
     "person-photos-local": cmd_person_photos_local,
+    "people-query": cmd_people_query,
     "people-stats": cmd_people_stats,
     # END: snoc-shannon local database commands
     "reminders": cmd_reminders,
