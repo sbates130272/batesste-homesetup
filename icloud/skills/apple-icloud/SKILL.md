@@ -69,13 +69,17 @@ $PY $CTL person-photos-local 90 -n 10  # photos for person ID 90
 **Boolean queries** with AND, OR, NOT:
 
 ```bash
-$PY $CTL people-query '395187,31211'      # Angela OR Adrian
+$PY $CTL people-query '395187,31211'      # Angela OR Adrian (by ID)
+$PY $CTL people-query '"Angela","Adrian"' # Angela OR Adrian (by name)
 $PY $CTL people-query '395187&31211'      # Angela AND Adrian
-$PY $CTL people-query '395187,!31211'     # Angela AND NOT Adrian
+$PY $CTL people-query '"Angela",!"Stephen"' # Angela AND NOT Stephen
 $PY $CTL people-query '395187,31211&!90'  # (Angela OR Adrian) AND NOT Stephen
 ```
 
 Syntax: comma (`,`) = OR, ampersand (`&`) = AND, exclamation (`!`) = NOT.
+Use numeric IDs or quoted names (resolved via ZDISPLAYNAME or ZFULLNAME).
+Operator precedence: `&` binds tighter than `,` (parsed left-to-right, `&` first).
+For `(A OR B) AND NOT C`, write `'A&!C,B&!C'`.
 
 The iCloud CloudKit API has `CPLPerson`/`CPLFaceCrop` record types but
 they are not indexable. The local database approach provides complete
