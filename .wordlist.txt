@@ -528,3 +528,6 @@ dateutil
 walkthrough
 ZFULLNAME
 PrimarySync
+icalendar
+QUERYABLE
+SharedSync
