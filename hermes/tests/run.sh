@@ -1600,7 +1600,7 @@ if grep -qE 'fixture-[a-z]+-value' "$T/env.out"; then
 else
     ok "check prints names only"
 fi
-printf 'FIREFLY_API_TOKEN=x\nAPI_SERVER_KEY=x\nWHATSAPP_HOME_CHANNEL=x\n' >> "$T/agent"
+printf 'FIREFLY_API_TOKEN=x\nTAILSCALE_API_KEY=x\nAPI_SERVER_KEY=x\nWHATSAPP_HOME_CHANNEL=x\n' >> "$T/agent"
 sed -i '/^HERMES_CUSTOM_/d' "$T/agent"
 HERMES_ENV="$T/agent" "$HERMES/check-env.sh" > "$T/env2.out" 2>&1 \
     && ok "complete file passes" || { fail "complete file passes"; sed 's/^/        /' "$T/env2.out"; }

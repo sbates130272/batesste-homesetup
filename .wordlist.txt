@@ -476,3 +476,10 @@ strix's
 decomposer
 SVG
 PNG
+pyicloud
+caldav
+carddav
+icloudctl
+venvs
+sqlite
+keystore
