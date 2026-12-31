@@ -852,9 +852,11 @@ def cmd_people_query(args) -> None:
       - Comma (,) = OR
       - Ampersand (&) = AND
       - Exclamation (!) = NOT
+      - Person IDs (numeric) or names (quoted strings)
     
     Examples:
-      '395187,31211'           -> Angela OR Adrian
+      '395187,31211'           -> Angela OR Adrian (by ID)
+      '"Angela","Adrian"'      -> Angela OR Adrian (by name)
       '395187&31211'           -> Angela AND Adrian
       '395187,!31211'          -> Angela AND NOT Adrian
       '395187,31211&!90'       -> (Angela OR Adrian) AND NOT Stephen
@@ -866,28 +868,61 @@ def cmd_people_query(args) -> None:
     
     expr = args.expression
     
-    # Parse: first split on & (AND has higher precedence), then on , (OR)
-    # Actually, let's parse left-to-right with & binding tighter than ,
-    # Split on , first (OR), then within each OR clause, split on & (AND)
+    # First, resolve any quoted names to person IDs
+    # Find all quoted strings (names) and resolve them
+    import re
+    name_pattern = r'"([^"]+)"'
+    names = re.findall(name_pattern, expr)
+    
+    # Build a mapping of name -> person_id
+    name_to_id = {}
+    for name in names:
+        # Query for this name (try ZDISPLAYNAME first, then ZFULLNAME)
+        # Write query to temp file to avoid shell quoting issues
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.sql', delete=False) as f:
+            f.write(f"SELECT Z_PK, ZDISPLAYNAME, ZFULLNAME FROM ZPERSON WHERE ZDISPLAYNAME = '{name}' OR ZFULLNAME = '{name}' LIMIT 1;")
+            temp_sql = f.name
+        
+        try:
+            # Copy temp file to remote and execute
+            subprocess.run(f"scp -q {temp_sql} {host}:/tmp/name_query.sql", shell=True, timeout=10)
+            cmd = f"ssh {host} 'sqlite3 {db_path} < /tmp/name_query.sql'"
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+            
+            if result.returncode == 0 and result.stdout.strip():
+                parts = result.stdout.strip().split('|')
+                if len(parts) >= 1:
+                    person_id = parts[0]
+                    name_to_id[name] = person_id
+        finally:
+            os.unlink(temp_sql)
+    
+    # Replace quoted names with their IDs in the expression
+    resolved_expr = expr
+    for name, person_id in name_to_id.items():
+        resolved_expr = resolved_expr.replace(f'"{name}"', person_id)
+    
+    # Check if any names couldn't be resolved
+    unresolved = [name for name in names if name not in name_to_id]
+    if unresolved:
+        die(f"Could not find people with names: {', '.join(unresolved)}")
+    
+    # Now parse the resolved expression
     or_clauses = []
-    for or_part in expr.split(','):
+    for or_part in resolved_expr.split(','):
         or_part = or_part.strip()
-        # Split on & for AND within this OR clause
         and_terms = []
         for and_part in or_part.split('&'):
             and_part = and_part.strip()
             if and_part.startswith('!'):
-                # NOT condition
                 person_id = and_part[1:]
                 and_terms.append(f"a.Z_PK NOT IN (SELECT ZASSETFORFACE FROM ZDETECTEDFACE WHERE ZPERSONFORFACE = {person_id})")
             else:
-                # Positive condition
                 person_id = and_part
                 and_terms.append(f"a.Z_PK IN (SELECT ZASSETFORFACE FROM ZDETECTEDFACE WHERE ZPERSONFORFACE = {person_id})")
-        # Join AND terms within this OR clause
         or_clauses.append("(" + " AND ".join(and_terms) + ")")
     
-    # Join OR clauses
     where_clause = " OR ".join(or_clauses)
     
     query = f"""
