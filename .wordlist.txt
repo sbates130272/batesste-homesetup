@@ -523,3 +523,8 @@ ZDISPLAYNAME
 CloudKit
 ZVERIFIEDTYPE
 photosws
+txt
+dateutil
+walkthrough
+ZFULLNAME
+PrimarySync
