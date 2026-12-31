@@ -66,9 +66,29 @@ $PY $CTL people-local --all -n 20  # include unnamed people
 $PY $CTL person-photos-local 90 -n 10  # photos for person ID 90
 ```
 
+**Boolean queries** with AND, OR, NOT:
+
+```bash
+$PY $CTL people-query '395187,31211'      # Angela OR Adrian
+$PY $CTL people-query '395187&31211'      # Angela AND Adrian
+$PY $CTL people-query '395187,!31211'     # Angela AND NOT Adrian
+$PY $CTL people-query '395187,31211&!90'  # (Angela OR Adrian) AND NOT Stephen
+```
+
+Syntax: comma (`,`) = OR, ampersand (`&`) = AND, exclamation (`!`) = NOT.
+
 The iCloud CloudKit API has `CPLPerson`/`CPLFaceCrop` record types but
 they are not indexable. The local database approach provides complete
 access to all people, including unnamed clusters.
+
+**ZVERIFIEDTYPE semantics** (the "unnamed" marker is more nuanced than it appears):
+- `ZVERIFIEDTYPE=1`: Verified/named people (1,433 clusters)
+- `ZVERIFIEDTYPE=0`: Unverified (26,204 clusters, but 19,372 have 0 faces — deleted/merged placeholders)
+- `ZVERIFIEDTYPE=-2`: Deleted/merged (1,234 clusters, all 0 faces)
+- `ZVERIFIEDTYPE=2`: Suggested/pending review (18 clusters, only one has faces)
+
+The "real" unnamed people count is ~6,832 (clusters with actual faces but no name),
+not 26,204. Use `ZFACECOUNT > 0` to filter out empty placeholders.
 
 Downloaded photos land in `~/Downloads/icloud/` (or `--out`).
 
@@ -154,6 +174,15 @@ Schema, key tables (ZPERSON / ZDETECTEDFACE / ZASSET), and ready-made queries:
 `references/photos-sqlite.md`. Pitfalls: always `-readonly` (Photos app holds
 the DB); the path contains a space — escape it in every shell layer; timestamps
 are Core Data epoch (2001-01-01), not Unix.
+
+**ZVERIFIEDTYPE semantics** (the "unnamed" marker is more nuanced than it appears):
+- `ZVERIFIEDTYPE=1`: Verified/named people (1,433 clusters)
+- `ZVERIFIEDTYPE=0`: Unverified (26,204 clusters, but 19,372 have 0 faces — deleted/merged placeholders)
+- `ZVERIFIEDTYPE=-2`: Deleted/merged (1,234 clusters, all 0 faces)
+- `ZVERIFIEDTYPE=2`: Suggested/pending review (18 clusters, only one has faces)
+
+The "real" unnamed people count is ~6,832 (clusters with actual faces but no name),
+not 26,204. Use `ZFACECOUNT > 0` to filter out empty placeholders.
 
 ### Path 2: Album structure via pyicloud (API-only, no SSH)
 
