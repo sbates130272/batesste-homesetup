@@ -158,3 +158,14 @@ plugins:
     tier: community
     reviewed: 008c083742c8d55de970b2159130abeb85b82037
     state: enabled
+
+  # Usage dashboard: API-equivalent cost per model, project, day and hour,
+  # each chat request, sub-agent and Kanban card with duration, tokens, cost
+  # and difficulty level. Reads state.db read-only; post_api_request hook
+  # records time, model and token counts. Access via Usage tab in web
+  # dashboard or `/usage-dashboard` command.
+  hermes-metrics:
+    catalog: hermes-metrics
+    tier: community
+    reviewed: 021da74e653a378798fd53e34bff8554b09c16e3
+    state: enabled
