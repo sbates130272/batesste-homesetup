@@ -317,6 +317,23 @@ for skill_src in "${SCRIPT_DIR}"/skills/*/*/; do
     fi
 done
 
+# The skills from ~/.batesste-dotfiles that Hermes should also see:
+# - vendor/amd-skills/skills/ (37 AMD skills, git submodule)
+# - claude/.claude/skills/ (make-powerpoint + converted Claude commands)
+# These are external_dirs in config.yaml, not mirrored into ~/.hermes/skills/.
+DOTFILES_SKILLS=(
+    "${HOME}/.batesste-dotfiles/vendor/amd-skills/skills"
+    "${HOME}/.batesste-dotfiles/claude/.claude/skills"
+)
+echo "==> Checking external skill directories..."
+for ext_dir in "${DOTFILES_SKILLS[@]}"; do
+    if [[ -d "${ext_dir}" ]]; then
+        echo "    ${ext_dir} (present)"
+    else
+        echo "    ${ext_dir} (missing, will be skipped by Hermes)"
+    fi
+done
+
 # The rooms and devices the agent is told about, generated from
 # ../house/inventory.yaml. Installed into the skill that already holds
 # the service map; the skill itself lives only on this box.
