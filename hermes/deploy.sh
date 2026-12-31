@@ -380,6 +380,15 @@ else
     "${SCRIPT_DIR}/scripts/register_machines.sh" | sed 's/^/    /'
 fi
 
+# Set up shell completion using hermes' built-in completion command.
+# Generates and caches the completion script for fast shell startup.
+echo "==> Setting up shell completion..."
+if $DRY_RUN; then
+    echo "[dry-run] ${SCRIPT_DIR}/scripts/setup_completion.sh"
+else
+    "${SCRIPT_DIR}/scripts/setup_completion.sh" | sed 's/^/    /'
+fi
+
 if $DRY_RUN; then
     # As things stand now, before anything a real deploy would change: a
     # name missing from plugins.enabled, or a missing plugin this repo
