@@ -54,6 +54,22 @@ $PY $CTL reminders [--list NAME] [--all]
 $PY $CTL reminder-add "text" --list NAME --confirm   # the only write
 ```
 
+### People Collection (snoc-shannon local database)
+
+Access the full People collection (27,637 people, 88,957 faces) from the
+local Photos library on snoc-shannon:
+
+```bash
+$PY $CTL people-stats           # library statistics
+$PY $CTL people-local -n 20     # top 20 people by photo count
+$PY $CTL people-local --all -n 20  # include unnamed people
+$PY $CTL person-photos-local 90 -n 10  # photos for person ID 90
+```
+
+The iCloud CloudKit API has `CPLPerson`/`CPLFaceCrop` record types but
+they are not indexable. The local database approach provides complete
+access to all people, including unnamed clusters.
+
 Downloaded photos land in `~/Downloads/icloud/` (or `--out`).
 
 ## Keep-alive (systemd timer, repo-owned)
@@ -119,3 +135,52 @@ the state is missing, stale (>13 h on an up box), or unhealthy.
   session (`icloudctl contacts`).
 - **App passwords**: 19 chars `xxxx-xxxx-xxxx-xxxx` (lowercase + digits).
   Generating a fresh one does not fix a wrong email address.
+
+## People/Faces data — two access paths
+
+### Path 1: Full collection via local Photos.sqlite (preferred)
+
+The complete People collection — named AND unnamed/unlinked faces — lives in the
+local Photos library database on **snoc-shannon** (macOS, SSH as `batesste`).
+Query it with `scripts/extract_people.py` (stats / list / all / photos) or raw
+sqlite3 over SSH. This is the only way to see unnamed people (~26k of them in
+Stephen's library, vs 5 person-albums via the API).
+
+```bash
+ssh batesste@snoc-shannon 'sqlite3 -readonly ~/Pictures/Photos\ Library.photoslibrary/database/Photos.sqlite "SELECT COUNT(*) FROM ZPERSON"'
+```
+
+Schema, key tables (ZPERSON / ZDETECTEDFACE / ZASSET), and ready-made queries:
+`references/photos-sqlite.md`. Pitfalls: always `-readonly` (Photos app holds
+the DB); the path contains a space — escape it in every shell layer; timestamps
+are Core Data epoch (2001-01-01), not Unix.
+
+### Path 2: Album structure via pyicloud (API-only, no SSH)
+
+iCloud exposes only people who have a person sub-album under the "People"
+`PhotoAlbumFolder`. `icloudctl.py people` / `person-photos "Name"` list them.
+This is a partial view — it misses every unnamed cluster.
+
+```python
+photos = svc.photos
+albums = photos.albums
+people_album = next(a for a in albums if getattr(a, 'name', None) == 'People')
+person_albums = [a for a in albums if getattr(a, '_parent_id', None) == people_album.id]
+```
+
+Counting photos per album requires iteration and is slow; use `person-photos -n`
+to sample. For the full collection, use Path 1 instead.
+
+**Why not CloudKit queries?** The CloudKit database (`com.apple.photos.cloud`)
+has `CPLPerson` and `CPLFaceCrop` record types, but they are **not indexable**
+(FIELD_NOT_QUERYABLE on `/records/query`), and 50 pages (~10,000 records) of
+change-history enumeration surfaced zero of them — only CPLAsset, CPLMaster,
+CPLContainerRelation. Only PrimarySync and SharedSync zones exist.
+
+**Confirmed dead ends** (do not retry):
+- `CPLPerson`, `CPLFaceCrop`, `CPLAlbum` — exist but "not marked indexable"
+- `CPLPersonByPositionLive`, `CPLPersonLive`, `CPLFaceByPositionLive`, `CPLFaceLive`,
+  `CPLPersonByAssetDate`, `CPLFaceByAssetDate`, `CPLPersonCluster`, `CPLFaceCluster` — NOT_FOUND
+- `people` field in CPLAsset records — exists but empty
+- `photosws` endpoint (pNN-photosws.icloud.com) — no accessible People endpoints
+- Change-history enumeration — no People records in the change stream
