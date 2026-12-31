@@ -579,9 +579,314 @@ def cmd_contacts(args) -> None:
         print(f"  ... {len(rows) - args.limit} more (use --limit N)")
 
 
+
+# --------------------------------------------------------------------------
+# iCloud Photos People API (via album structure)
+# --------------------------------------------------------------------------
+
+
+def cmd_people(args) -> None:
+    """List people from iCloud Photos (person albums under People folder)."""
+    svc = get_web_service()
+    photos = svc.photos
+    
+    try:
+        # Find the People album
+        albums = photos.albums
+        people_album = None
+        for album in albums:
+            if hasattr(album, 'name') and album.name == 'People':
+                people_album = album
+                break
+        
+        if not people_album:
+            print("No People album found in iCloud Photos")
+            return
+        
+        # Find all person albums (children of People)
+        people_id = people_album.id
+        person_albums = []
+        for album in albums:
+            if hasattr(album, '_parent_id') and album._parent_id == people_id:
+                person_albums.append(album)
+        
+        if not person_albums:
+            print("No people found in iCloud Photos")
+            return
+        
+        # Sort by name
+        person_albums.sort(key=lambda a: a.name)
+        
+        if args.json:
+            import json
+            result = []
+            for album in person_albums:
+                # Count photos in each album
+                photo_count = sum(1 for _ in album)
+                result.append({
+                    'name': album.name,
+                    'id': album.id,
+                    'photo_count': photo_count,
+                })
+            print(json.dumps(result, indent=2))
+            return
+        
+        # Text output
+        print(f"Found {len(person_albums)} people in iCloud Photos:\n")
+        for album in person_albums:
+            # Count photos (this may be slow for large libraries)
+            try:
+                photo_count = sum(1 for _ in album)
+            except Exception:
+                photo_count = "?"
+            print(f"  {album.name:<30} {photo_count:>5} photos  (id: {album.id})")
+    
+    except Exception as e:
+        print(f"Error accessing people: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+
+
+def cmd_person_photos(args) -> None:
+    """List photos for a specific person."""
+    svc = get_web_service()
+    photos = svc.photos
+    
+    try:
+        # Find the People album
+        albums = photos.albums
+        people_album = None
+        for album in albums:
+            if hasattr(album, 'name') and album.name == 'People':
+                people_album = album
+                break
+        
+        if not people_album:
+            die("No People album found in iCloud Photos")
+        
+        # Find the person album by name or ID
+        person_album = None
+        people_id = people_album.id
+        for album in albums:
+            if hasattr(album, '_parent_id') and album._parent_id == people_id:
+                if album.name == args.person_name or album.id == args.person_name:
+                    person_album = album
+                    break
+        
+        if not person_album:
+            die(f"Person not found: {args.person_name}")
+        
+        # List photos
+        limit = args.limit if hasattr(args, 'limit') else 50
+        count = 0
+        rows = []
+        
+        for photo in person_album:
+            if count >= limit:
+                break
+            
+            photo_info = {
+                'id': photo.id,
+                'filename': getattr(photo, 'filename', '?'),
+            }
+            
+            if args.json:
+                rows.append(photo_info)
+            else:
+                print(f"  {photo.id}  {photo_info['filename']}")
+            
+            count += 1
+        
+        if args.json:
+            import json
+            print(json.dumps(rows, indent=2))
+        elif count == 0:
+            print(f"No photos found for {person_album.name}")
+        else:
+            print(f"\nShowing {count} photos (limit: {limit})")
+    
+    except Exception as e:
+        die(f"Error accessing person photos: {type(e).__name__}: {e}")
+
+
+# BEGIN: snoc-shannon local database commands
+def cmd_people_local(args) -> None:
+    """List people from snoc-shannon Photos library."""
+    import subprocess
+    
+    host = "batesste@snoc-shannon"
+    db_path = "~/Pictures/Photos\\ Library.photoslibrary/database/Photos.sqlite"
+    
+    # Build query
+    if args.all:
+        query = f"""
+        SELECT 
+            p.Z_PK,
+            p.ZDISPLAYNAME,
+            p.ZFULLNAME,
+            COUNT(DISTINCT f.ZASSETFORFACE) as photo_count
+        FROM ZPERSON p
+        LEFT JOIN ZDETECTEDFACE f ON p.Z_PK = f.ZPERSONFORFACE
+        WHERE f.ZASSETVISIBLE = 1
+        GROUP BY p.Z_PK
+        ORDER BY photo_count DESC
+        LIMIT {args.limit}
+        """
+    else:
+        query = f"""
+        SELECT 
+            p.Z_PK,
+            p.ZDISPLAYNAME,
+            p.ZFULLNAME,
+            COUNT(DISTINCT f.ZASSETFORFACE) as photo_count
+        FROM ZPERSON p
+        LEFT JOIN ZDETECTEDFACE f ON p.Z_PK = f.ZPERSONFORFACE
+        WHERE f.ZASSETVISIBLE = 1
+          AND p.ZDISPLAYNAME IS NOT NULL
+        GROUP BY p.Z_PK
+        ORDER BY photo_count DESC
+        LIMIT {args.limit}
+        """
+    
+    # Run query
+    cmd = f"ssh {host} 'sqlite3 {db_path} \"{query}\"'"
+    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    
+    if result.returncode != 0:
+        die(f"Query failed: {result.stderr}")
+    
+    # Parse output
+    rows = []
+    for line in result.stdout.strip().split('\n'):
+        if not line:
+            continue
+        parts = line.split('|')
+        if len(parts) >= 4:
+            rows.append({
+                'id': int(parts[0]),
+                'display_name': parts[1] if parts[1] else None,
+                'full_name': parts[2] if parts[2] else None,
+                'photo_count': int(parts[3]) if parts[3] else 0,
+            })
+    
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    
+    if not rows:
+        print("No people found")
+        return
+    
+    print(f"Top {len(rows)} people by photo count:\n")
+    print(f"{'ID':<8} {'Name':<30} {'Full Name':<30} {'Photos':<10}")
+    print("-" * 80)
+    for row in rows:
+        name = row['display_name'] or '(unnamed)'
+        full_name = row['full_name'] or ''
+        print(f"{row['id']:<8} {name:<30} {full_name:<30} {row['photo_count']:<10}")
+
+
+def cmd_person_photos_local(args) -> None:
+    """List photos for a person from snoc-shannon Photos library."""
+    import subprocess
+    
+    host = "batesste@snoc-shannon"
+    db_path = "~/Pictures/Photos\\ Library.photoslibrary/database/Photos.sqlite"
+    person_id = args.person_id
+    
+    query = f"""
+    SELECT 
+        a.Z_PK as asset_id,
+        a.ZFILENAME,
+        a.ZDATECREATED,
+        a.ZDIRECTORY,
+        a.ZUUID
+    FROM ZASSET a
+    JOIN ZDETECTEDFACE f ON a.Z_PK = f.ZASSETFORFACE
+    WHERE f.ZPERSONFORFACE = {person_id}
+      AND a.ZTRASHEDSTATE = 0
+      AND a.ZHIDDEN = 0
+    LIMIT {args.limit}
+    """
+    
+    cmd = f"ssh {host} 'sqlite3 {db_path} \"{query}\"'"
+    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    
+    if result.returncode != 0:
+        die(f"Query failed: {result.stderr}")
+    
+    rows = []
+    for line in result.stdout.strip().split('\n'):
+        if not line:
+            continue
+        parts = line.split('|')
+        if len(parts) >= 5:
+            rows.append({
+                'asset_id': int(parts[0]),
+                'filename': parts[1],
+                'date_created': float(parts[2]) if parts[2] else 0,
+                'directory': parts[3],
+                'uuid': parts[4],
+            })
+    
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    
+    if not rows:
+        print(f"No photos found for person {person_id}")
+        return
+    
+    print(f"Photos for person {person_id} (showing {len(rows)}):\n")
+    print(f"{'Asset ID':<12} {'Filename':<50} {'Date':<20}")
+    print("-" * 85)
+    for row in rows:
+        print(f"{row['asset_id']:<12} {row['filename']:<50} {row['date_created']:<20}")
+
+
+def cmd_people_stats(args) -> None:
+    """Show statistics from snoc-shannon Photos library."""
+    import subprocess
+    
+    host = "batesste@snoc-shannon"
+    db_path = "~/Pictures/Photos\\ Library.photoslibrary/database/Photos.sqlite"
+    
+    queries = {
+        'total_people': "SELECT COUNT(*) FROM ZPERSON",
+        'named_people': "SELECT COUNT(*) FROM ZPERSON WHERE ZDISPLAYNAME IS NOT NULL",
+        'total_faces': "SELECT COUNT(*) FROM ZDETECTEDFACE",
+        'total_assets': "SELECT COUNT(*) FROM ZASSET WHERE ZTRASHEDSTATE = 0",
+    }
+    
+    stats = {}
+    for key, query in queries.items():
+        cmd = f"ssh {host} 'sqlite3 {db_path} \"{query}\"'"
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+        if result.returncode == 0:
+            stats[key] = int(result.stdout.strip())
+        else:
+            stats[key] = 0
+    
+    stats['unnamed_people'] = stats['total_people'] - stats['named_people']
+    
+    if args.json:
+        print(json.dumps(stats, indent=2))
+        return
+    
+    print("Photos Library Statistics (snoc-shannon):\n")
+    print(f"  Total people: {stats['total_people']}")
+    print(f"  Named people: {stats['named_people']}")
+    print(f"  Unnamed people: {stats['unnamed_people']}")
+    print(f"  Total faces: {stats['total_faces']}")
+    print(f"  Total assets: {stats['total_assets']}")
+# END: snoc-shannon local database commands
+
+
 # --------------------------------------------------------------------------
 # CalDAV layer (app-specific password): reminders
 # --------------------------------------------------------------------------
+
 
 def dav_calendars():
     try:
@@ -752,6 +1057,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-n", "--limit", type=int, default=100)
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("people", help="list people from iCloud Photos")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("person-photos", help="list photos for a specific person")
+    sp.add_argument("person_name", help="person name or album ID")
+    sp.add_argument("-n", "--limit", type=int, default=50)
+    sp.add_argument("--json", action="store_true")
+
+    # BEGIN: snoc-shannon local database commands
+    sp = sub.add_parser("people-local", help="list people from snoc-shannon Photos library")
+    sp.add_argument("-n", "--limit", type=int, default=50, help="number of people to show")
+    sp.add_argument("--all", action="store_true", help="include unnamed people")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("person-photos-local", help="list photos for a person from snoc-shannon")
+    sp.add_argument("person_id", help="person ID (Z_PK from ZPERSON)")
+    sp.add_argument("-n", "--limit", type=int, default=50)
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("people-stats", help="show statistics from snoc-shannon Photos library")
+    sp.add_argument("--json", action="store_true")
+    # END: snoc-shannon local database commands
+
     sp = sub.add_parser("reminders", help="list CalDAV reminders (VTODO)")
     sp.add_argument("--list", help="only calendars whose name contains this")
     sp.add_argument("--all", action="store_true", help="include completed")
@@ -776,6 +1104,13 @@ COMMANDS = {
     "notes": cmd_notes,
     "note": cmd_note,
     "contacts": cmd_contacts,
+    "people": cmd_people,
+    "person-photos": cmd_person_photos,
+    # BEGIN: snoc-shannon local database commands
+    "people-local": cmd_people_local,
+    "person-photos-local": cmd_person_photos_local,
+    "people-stats": cmd_people_stats,
+    # END: snoc-shannon local database commands
     "reminders": cmd_reminders,
     "reminder-add": cmd_reminder_add,
 }

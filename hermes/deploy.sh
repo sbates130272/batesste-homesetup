@@ -369,6 +369,17 @@ else
     fi
 fi
 
+# The homelan machines the agent can SSH to: snoc-strix (primary inference),
+# snoc-shannon (macOS), snoc-thinkstation (ROCm/QEMU). Registered in Hermes'
+# machine registry so the agent can reach them via device="<label>" in tools.
+# Idempotent: checks if each machine exists before adding.
+echo "==> Registering homelan machines..."
+if $DRY_RUN; then
+    "${SCRIPT_DIR}/scripts/register_machines.sh" --dry-run | sed 's/^/    /'
+else
+    "${SCRIPT_DIR}/scripts/register_machines.sh" | sed 's/^/    /'
+fi
+
 if $DRY_RUN; then
     # As things stand now, before anything a real deploy would change: a
     # name missing from plugins.enabled, or a missing plugin this repo
