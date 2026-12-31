@@ -967,11 +967,22 @@ def cmd_people_query(args) -> None:
         print(f"No photos found matching expression: {expr}")
         return
     
+    # Convert Core Data timestamps to readable dates
+    from datetime import datetime, timedelta
+    # Core Data epoch is 2001-01-01 00:00:00 UTC
+    core_data_epoch = datetime(2001, 1, 1)
+    
     print(f"Photos matching '{expr}' (showing {len(rows)}):\n")
     print(f"{'Asset ID':<12} {'Filename':<50} {'Date':<20}")
     print("-" * 85)
     for row in rows:
-        print(f"{row['asset_id']:<12} {row['filename']:<50} {row['date_created']:<20}")
+        # Convert Core Data timestamp to datetime
+        if row['date_created'] > 0:
+            dt = core_data_epoch + timedelta(seconds=row['date_created'])
+            date_str = dt.strftime('%Y-%m-%d %H:%M')
+        else:
+            date_str = 'N/A'
+        print(f"{row['asset_id']:<12} {row['filename']:<50} {date_str:<20}")
 
 
 def cmd_people_stats(args) -> None:
