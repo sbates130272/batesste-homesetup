@@ -936,6 +936,7 @@ def cmd_people_query(args) -> None:
     WHERE {where_clause}
       AND a.ZTRASHEDSTATE = 0
       AND a.ZHIDDEN = 0
+    ORDER BY a.ZDATECREATED DESC
     LIMIT {args.limit}
     """
     
